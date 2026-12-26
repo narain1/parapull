@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Parapull · parallel downloader in your browser</title>
+  <meta name="description" content="aria2-style segmented parallel downloader that runs entirely in your browser.">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Para<span>pull</span></h1>
+      <p>Segmented, parallel downloads straight from your browser. Paste a URL, <code>curl</code> or <code>wget</code> command.</p>
+    </header>
+
+    <section class="card" id="input-card">
+      <textarea id="input" rows="3" spellcheck="false"
+        placeholder="https://example.com/big.iso&#10;curl -L -H 'Authorization: Bearer …' https://example.com/file.zip"></textarea>
+      <div class="opts">
+        <label>Connections <input id="conns" type="number" min="1" max="32" value="8"></label>
+        <label>Piece size
+          <select id="piece">
+            <option value="1048576">1 MiB</option>
+            <option value="4194304" selected>4 MiB</option>
+            <option value="16777216">16 MiB</option>
+            <option value="67108864">64 MiB</option>
+          </select>
+        </label>
+        <label>Retries <input id="retries" type="number" min="0" max="20" value="5"></label>
+        <label class="check"><input id="keep" type="checkbox"> Keep parts after merge</label>
+      </div>
+      <div class="row">
+        <button id="analyze" class="primary">Analyze</button>
+        <span id="msg" class="muted"></span>
+      </div>
+      <ul id="warnings"></ul>
+    </section>
+
+    <section class="card hidden" id="job">
+      <div class="job-head">
+        <div>
+          <h2 id="fname">file</h2>
+          <div class="muted" id="meta"></div>
+        </div>
+        <div class="btns">
+          <button id="start" class="primary">Choose folder &amp; start</button>
+          <button id="pause" class="hidden">Pause</button>
+          <button id="cancel" class="hidden danger">Cancel</button>
+        </div>
+      </div>
+
+      <div class="bar"><div id="bar-fill"></div><span id="bar-text">0%</span></div>
+      <div class="stats">
+        <div><b id="s-speed">–</b><small>speed</small></div>
+        <div><b id="s-done">–</b><small>downloaded</small></div>
+        <div><b id="s-eta">–</b><small>ETA</small></div>
+        <div><b id="s-pieces">–</b><small>pieces</small></div>
+        <div><b id="s-status">ready</b><small>status</small></div>
+      </div>
+
+      <canvas id="strip" height="22"></canvas>
+      <canvas id="grid"></canvas>
+      <canvas id="spark" height="48"></canvas>
+
+      <div class="legend">
+        <i class="pend"></i>pending <i class="act"></i>downloading (hue = connection) <i class="done"></i>done <i class="err"></i>retrying
+      </div>
+      <div class="muted" id="where"></div>
+      <pre id="log"></pre>
+    </section>
+
+    <footer class="muted">
+      Everything runs locally. The server hosting the file must allow cross-origin requests (CORS) and byte ranges.
+      <a href="https://github.com/narain1/parapull">Source</a>
+    </footer>
+  </main>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

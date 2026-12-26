@@ -1,0 +1,177 @@
+import { partName } from './storage.js';
+import { filenameFromDisposition, filenameFromUrl, sanitizeFilename } from './parse.js';
+
+export const PIECE = { PENDING: 0, ACTIVE: 1, DONE: 2, ERROR: 3 };
+const MAX_PIECES = 4096;
+
+const sleep = (ms, signal) => new Promise((res, rej) => {
+  const t = setTimeout(res, ms);
+  signal?.addEventListener('abort', () => { clearTimeout(t); rej(new DOMException('Aborted', 'AbortError')); }, { once: true });
+});
+
+function buildInit(req, extra = {}) {
+  return { method: 'GET', headers: { ...req.headers, ...(extra.range ? { Range: extra.range } : {}) },
+    credentials: 'omit', cache: 'no-store', signal: extra.signal };
+}
+
+/** Ask the server for size, range support and filename. Uses a 1-byte ranged GET. */
+export async function probe(req, signal) {
+  const res = await fetch(req.url, buildInit(req, { range: 'bytes=0-0', signal }));
+  res.body?.cancel().catch(() => {});
+  if (!res.ok) throw new Error(`Server answered ${res.status} ${res.statusText}`);
+  let size = null, ranges = false;
+  if (res.status === 206) {
+    const m = /\/(\d+)\s*$/.exec(res.headers.get('content-range') || '');
+    if (m) { size = Number(m[1]); ranges = true; }
+  } else {
+    const len = res.headers.get('content-length');
+    if (len) size = Number(len);
+  }
+  const name = req.filename
+    || filenameFromDisposition(res.headers.get('content-disposition'))
+    || filenameFromUrl(res.url || req.url);
+  return {
+    size, ranges, finalUrl: res.url || req.url,
+    type: res.headers.get('content-type') || 'application/octet-stream',
+    name: sanitizeFilename(name),
+  };
+}
+
+export function planPieces(size, ranges, pieceSize) {
+  if (!ranges || !size) return [{ i: 0, start: 0, end: size ? size - 1 : null, size, got: 0, state: PIECE.PENDING, conn: -1 }];
+  let ps = pieceSize;
+  if (Math.ceil(size / ps) > MAX_PIECES) ps = Math.ceil(size / MAX_PIECES);
+  const pieces = [];
+  for (let s = 0, i = 0; s < size; s += ps, i++) {
+    const e = Math.min(s + ps, size) - 1;
+    pieces.push({ i, start: s, end: e, size: e - s + 1, got: 0, state: PIECE.PENDING, conn: -1 });
+  }
+  return pieces;
+}
+
+export class Downloader {
+  constructor({ req, info, storage, connections = 8, pieceSize = 4 << 20, retries = 5, onUpdate, onLog }) {
+    Object.assign(this, { req, info, storage, connections, retries, onUpdate, onLog });
+    this.pieces = planPieces(info.size, info.ranges, pieceSize);
+    this.downloaded = 0;      // bytes in finished pieces + in-flight bytes
+    this.samples = [];        // [time, bytes] for speed
+    this.status = 'idle';     // idle | downloading | paused | merging | done | error
+    this.error = null;
+    this.merge = { done: 0, total: 0 };
+  }
+
+  get doneCount() { return this.pieces.filter((p) => p.state === PIECE.DONE).length; }
+
+  speed() {
+    const now = performance.now();
+    this.samples = this.samples.filter(([t]) => now - t < 3000);
+    if (this.samples.length < 2) return 0;
+    const [t0, b0] = this.samples[0];
+    const [t1, b1] = this.samples[this.samples.length - 1];
+    return t1 > t0 ? ((b1 - b0) * 1000) / (t1 - t0) : 0;
+  }
+
+  #tick(delta = 0) {
+    this.downloaded += delta;
+    if (delta) this.samples.push([performance.now(), this.downloaded]);
+    this.onUpdate?.();
+  }
+
+  async start() {
+    if (this.status === 'downloading') return;
+    this.abort = new AbortController();
+    this.status = 'downloading';
+    this.error = null;
+    this.samples = [];
+    const single = this.pieces.length === 1 && !this.info.ranges;
+
+    // Resume: parts already on disk with the right size count as done.
+    for (const p of this.pieces) {
+      if (p.state === PIECE.DONE) continue;
+      p.got = 0; p.state = PIECE.PENDING;
+      if (!single && await this.storage.hasPart(partName(p.i), p.size) !== null) {
+        p.state = PIECE.DONE; p.got = p.size;
+      }
+    }
+    this.downloaded = this.pieces.reduce((n, p) => n + (p.state === PIECE.DONE ? p.size : 0), 0);
+    this.#tick();
+
+    const queue = this.pieces.filter((p) => p.state === PIECE.PENDING);
+    const n = Math.min(this.connections, queue.length);
+    const failures = [];
+    await Promise.all(Array.from({ length: n }, async (_, c) => {
+      while (queue.length && !this.abort.signal.aborted && !failures.length) {
+        const p = queue.shift();
+        try { await this.#fetchPiece(p, c); }
+        catch (e) {
+          if (this.abort.signal.aborted) return;
+          p.state = PIECE.ERROR; failures.push(e);
+        }
+      }
+    }));
+
+    if (this.abort.signal.aborted) { this.status = 'paused'; this.#tick(); return; }
+    if (failures.length) { this.status = 'error'; this.error = failures[0].message; this.#tick(); return; }
+
+    try {
+      this.status = 'merging';
+      this.merge = { done: 0, total: this.pieces.length };
+      this.#tick();
+      const names = this.pieces.map((p) => partName(p.i));
+      const r = await this.storage.finish(this.info.name, names, {
+        keepParts: this.keepParts,
+        onProgress: (d, t) => { this.merge = { done: d, total: t }; this.#tick(); },
+      });
+      this.savedTo = r.where;
+      this.status = 'done';
+    } catch (e) {
+      this.status = 'error'; this.error = `Merge failed: ${e.message}`;
+    }
+    this.#tick();
+  }
+
+  pause() { this.abort?.abort(); }
+
+  async cancel() {
+    this.pause();
+    await this.storage.cleanup();
+    this.status = 'idle';
+    this.#tick();
+  }
+
+  async #fetchPiece(p, conn) {
+    for (let attempt = 0; ; attempt++) {
+      p.state = PIECE.ACTIVE; p.conn = conn;
+      this.#tick(-p.got); p.got = 0;
+      let w;
+      try {
+        const range = this.info.ranges ? `bytes=${p.start}-${p.end}` : null;
+        const res = await fetch(this.req.url, buildInit(this.req, { range, signal: this.abort.signal }));
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (range && res.status !== 206) throw new Error('Server ignored the Range request');
+        w = await this.storage.writePart(partName(p.i));
+        const reader = res.body.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          await w.write(value);
+          p.got += value.byteLength;
+          this.#tick(value.byteLength);
+        }
+        if (p.size != null && p.got !== p.size) throw new Error(`Short read: ${p.got}/${p.size} bytes`);
+        await w.close();
+        p.state = PIECE.DONE; p.size ??= p.got;
+        this.#tick();
+        return;
+      } catch (e) {
+        if (w) await w.abort();
+        if (this.abort.signal.aborted) { this.#tick(-p.got); p.got = 0; p.state = PIECE.PENDING; throw e; }
+        this.#tick(-p.got); p.got = 0; p.state = PIECE.ERROR;
+        this.onLog?.(`piece ${p.i + 1}: ${e.message} (attempt ${attempt + 1}/${this.retries + 1})`);
+        if (attempt >= this.retries) throw e;
+        this.#tick();
+        await sleep(Math.min(500 * 2 ** attempt, 8000), this.abort.signal);
+      }
+    }
+  }
+}

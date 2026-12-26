@@ -5,21 +5,28 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Parapull · parallel downloader in your browser</title>
   <meta name="description" content="aria2-style segmented parallel downloader that runs entirely in your browser.">
+  <meta name="theme-color" content="#07090f">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%235b8cff'/%3E%3Cpath d='M8 9h4v14H8zM14 9h4v14h-4zM20 9h4v14h-4z' fill='%23fff' opacity='.9'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
+  <div class="aurora" aria-hidden="true"></div>
   <main>
     <header>
-      <h1>Para<span>pull</span></h1>
-      <p>Segmented, parallel downloads straight from your browser. Paste a URL, <code>curl</code> or <code>wget</code> command.</p>
+      <div class="logo" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+      <div>
+        <h1>Para<span>pull</span></h1>
+        <p>Parallel, segmented downloads that run entirely in your browser.</p>
+      </div>
     </header>
 
     <section class="card" id="input-card">
+      <label class="field-label" for="input">URL, <code>curl</code> or <code>wget</code> command</label>
       <textarea id="input" rows="3" spellcheck="false"
         placeholder="https://example.com/big.iso&#10;curl -L -H 'Authorization: Bearer …' https://example.com/file.zip"></textarea>
       <div class="opts">
-        <label>Connections <input id="conns" type="number" min="1" max="32" value="8"></label>
-        <label>Piece size
+        <label><span>Connections</span><input id="conns" type="number" min="1" max="32" value="8"></label>
+        <label><span>Piece size</span>
           <select id="piece">
             <option value="1048576">1 MiB</option>
             <option value="4194304" selected>4 MiB</option>
@@ -27,21 +34,20 @@
             <option value="67108864">64 MiB</option>
           </select>
         </label>
-        <label>Retries <input id="retries" type="number" min="0" max="20" value="5"></label>
-        <label class="check"><input id="keep" type="checkbox"> Keep parts after merge</label>
-      </div>
-      <div class="row">
+        <label><span>Retries</span><input id="retries" type="number" min="0" max="20" value="5"></label>
+        <label class="check"><input id="keep" type="checkbox"><span>Keep parts after merge</span></label>
         <button id="analyze" class="primary">Analyze</button>
-        <span id="msg" class="muted"></span>
       </div>
+      <div id="msg" class="notice hidden"></div>
       <ul id="warnings"></ul>
     </section>
 
     <section class="card hidden" id="job">
       <div class="job-head">
-        <div>
+        <div class="file-icon" aria-hidden="true"></div>
+        <div class="file-info">
           <h2 id="fname">file</h2>
-          <div class="muted" id="meta"></div>
+          <div id="meta" class="chips"></div>
         </div>
         <div class="btns">
           <button id="start" class="primary">Choose folder &amp; start</button>
@@ -50,28 +56,62 @@
         </div>
       </div>
 
-      <div class="bar"><div id="bar-fill"></div><span id="bar-text">0%</span></div>
-      <div class="stats">
-        <div><b id="s-speed">–</b><small>speed</small></div>
-        <div><b id="s-done">–</b><small>downloaded</small></div>
-        <div><b id="s-eta">–</b><small>ETA</small></div>
-        <div><b id="s-pieces">–</b><small>pieces</small></div>
-        <div><b id="s-status">ready</b><small>status</small></div>
+      <div class="hero">
+        <div class="ring-wrap">
+          <svg viewBox="0 0 120 120" class="ring" aria-hidden="true">
+            <defs>
+              <linearGradient id="rg" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="#5b8cff"/><stop offset="1" stop-color="#2ee6a6"/>
+              </linearGradient>
+            </defs>
+            <circle cx="60" cy="60" r="52" class="ring-bg"/>
+            <circle cx="60" cy="60" r="52" class="ring-fg" id="ring" pathLength="100"/>
+          </svg>
+          <div class="ring-text"><b id="pct">0%</b><small id="s-status">ready</small></div>
+        </div>
+        <div class="stats">
+          <div class="stat big"><small>Speed</small><b id="s-speed">–</b></div>
+          <div class="stat"><small>Downloaded</small><b id="s-done">–</b></div>
+          <div class="stat"><small>Time left</small><b id="s-eta">–</b></div>
+          <div class="stat"><small>Pieces</small><b id="s-pieces">–</b></div>
+          <div class="stat"><small>Elapsed</small><b id="s-elapsed">–</b></div>
+          <div class="stat"><small>Retries</small><b id="s-retries">0</b></div>
+        </div>
       </div>
 
-      <canvas id="strip" height="22"></canvas>
-      <canvas id="grid"></canvas>
-      <canvas id="spark" height="48"></canvas>
+      <div class="panel-head">
+        <h3>File map</h3>
+        <span class="muted">left = first byte, right = last byte</span>
+      </div>
+      <canvas id="strip"></canvas>
 
+      <div class="panel-head">
+        <h3>Pieces</h3>
+        <div class="tabs" role="tablist">
+          <button class="tab active" data-view="grid" role="tab">Blocks</button>
+          <button class="tab" data-view="timeline" role="tab">Timeline</button>
+        </div>
+      </div>
+      <div class="viz-box"><canvas id="viz"></canvas><div id="tip" class="tip hidden"></div></div>
       <div class="legend">
-        <i class="pend"></i>pending <i class="act"></i>downloading (hue = connection) <i class="done"></i>done <i class="err"></i>retrying
+        <span><i class="pend"></i>pending</span>
+        <span><i class="act"></i>downloading (colour = connection)</span>
+        <span><i class="done"></i>done</span>
+        <span><i class="err"></i>failed, retrying</span>
       </div>
-      <div class="muted" id="where"></div>
+
+      <div class="panel-head"><h3>Connections</h3></div>
+      <div id="lanes" class="lanes"></div>
+
+      <div class="panel-head"><h3>Throughput</h3><span class="muted" id="peak"></span></div>
+      <canvas id="spark"></canvas>
+
+      <div class="muted where" id="where"></div>
       <pre id="log"></pre>
     </section>
 
     <footer class="muted">
-      Everything runs locally. The server hosting the file must allow cross-origin requests (CORS) and byte ranges.
+      Everything runs locally. The file's server must allow cross-origin requests (CORS) and byte ranges.
       <a href="https://github.com/narain1/parapull">Source</a>
     </footer>
   </main>

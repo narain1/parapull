@@ -58,6 +58,9 @@ export class Downloader {
     this.status = 'idle';     // idle | downloading | paused | merging | done | error
     this.error = null;
     this.merge = { done: 0, total: 0 };
+    this.timeline = [];       // {conn, i, t0, t1, ok} one entry per attempt, for the timeline view
+    this.connBytes = new Array(connections).fill(0);
+    this.tEnd = null;
   }
 
   get doneCount() { return this.pieces.filter((p) => p.state === PIECE.DONE).length; }
@@ -81,6 +84,7 @@ export class Downloader {
     if (this.status === 'downloading') return;
     this.abort = new AbortController();
     this.status = 'downloading';
+    this.tEnd = null;
     this.error = null;
     this.samples = [];
     const single = this.pieces.length === 1 && !this.info.ranges;
@@ -110,6 +114,7 @@ export class Downloader {
       }
     }));
 
+    this.tEnd = performance.now();
     if (this.abort.signal.aborted) { this.status = 'paused'; this.#tick(); return; }
     if (failures.length) { this.status = 'error'; this.error = failures[0].message; this.#tick(); return; }
 
@@ -143,6 +148,8 @@ export class Downloader {
     for (let attempt = 0; ; attempt++) {
       p.state = PIECE.ACTIVE; p.conn = conn;
       this.#tick(-p.got); p.got = 0;
+      const tl = { conn, i: p.i, t0: performance.now(), t1: null, ok: false };
+      this.timeline.push(tl);
       let w;
       try {
         const range = this.info.ranges ? `bytes=${p.start}-${p.end}` : null;
@@ -156,14 +163,17 @@ export class Downloader {
           if (done) break;
           await w.write(value);
           p.got += value.byteLength;
+          this.connBytes[conn] += value.byteLength;
           this.#tick(value.byteLength);
         }
         if (p.size != null && p.got !== p.size) throw new Error(`Short read: ${p.got}/${p.size} bytes`);
         await w.close();
         p.state = PIECE.DONE; p.size ??= p.got;
+        tl.t1 = p.doneAt = performance.now(); tl.ok = true;
         this.#tick();
         return;
       } catch (e) {
+        tl.t1 = performance.now();
         if (w) await w.abort();
         if (this.abort.signal.aborted) { this.#tick(-p.got); p.got = 0; p.state = PIECE.PENDING; throw e; }
         this.#tick(-p.got); p.got = 0; p.state = PIECE.ERROR;

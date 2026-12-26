@@ -1,90 +1,204 @@
 import { PIECE } from './downloader.js';
 
-const COLORS = { pend: '#1b2233', line: '#232b3d', done: '#2ecc8f', err: '#ff5d6c' };
-const hue = (conn) => (210 + conn * 47) % 360;
+export const hue = (conn) => (205 + conn * 47) % 360;
+const C = { pend: '#1a2133', pendEdge: 'rgba(255,255,255,.04)', done: '#2ee6a6', done2: '#1fb783', err: '#ff5d6c', grid: 'rgba(255,255,255,.06)', text: '#8893ac' };
+const FONT = '11px system-ui, sans-serif';
 
 function setup(canvas, cssHeight) {
   const dpr = window.devicePixelRatio || 1;
   const w = canvas.clientWidth;
-  if (cssHeight) canvas.style.height = cssHeight + 'px';
-  const h = cssHeight ?? canvas.clientHeight;
-  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-    canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
+  canvas.style.height = cssHeight + 'px';
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(cssHeight * dpr)) {
+    canvas.width = Math.round(w * dpr); canvas.height = Math.round(cssHeight * dpr);
   }
   const ctx = canvas.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, w, h);
-  return { ctx, w, h };
+  ctx.clearRect(0, 0, w, cssHeight);
+  return { ctx, w, h: cssHeight };
 }
 
-/** Square-ish grid, one cell per piece. Active cells fill left-to-right in their connection's hue. */
+function rr(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  if (r && ctx.roundRect) ctx.roundRect(x, y, w, h, r); else ctx.rect(x, y, w, h);
+}
+
+const activeColor = (conn, t, l = 58) => `hsl(${hue(conn)} 92% ${l + 8 * Math.sin(t / 220 + conn)}%)`;
+
+function doneGradient(ctx, x, y, w, h) {
+  const g = ctx.createLinearGradient(x, y, x, y + h);
+  g.addColorStop(0, C.done); g.addColorStop(1, C.done2);
+  return g;
+}
+
+// ---------------------------------------------------------------- block grid
+let layout = { view: 'grid' };
+
 export function drawGrid(canvas, pieces, t) {
   const n = pieces.length;
   const W = canvas.clientWidth;
-  const gap = n > 1500 ? 0.5 : n > 400 ? 1 : 2;
-  // Largest cell size such that n cells fit in width W within a max height of 420px.
-  let cell = Math.min(36, Math.max(3, Math.floor(Math.sqrt((W * Math.min(420, W)) / n))));
+  const maxH = 440;
+  let cell = Math.min(40, Math.max(4, Math.floor(Math.sqrt((W * Math.min(maxH, W)) / n))));
   let cols = Math.max(1, Math.floor(W / cell));
-  while (cell > 3 && Math.ceil(n / cols) * cell > 420) { cell--; cols = Math.max(1, Math.floor(W / cell)); }
+  while (cell > 4 && Math.ceil(n / cols) * cell > maxH) { cell--; cols = Math.max(1, Math.floor(W / cell)); }
   const rows = Math.ceil(n / cols);
-  const { ctx } = setup(canvas, Math.max(cell, rows * cell));
+  const padX = Math.floor((W - cols * cell) / 2);
+  const { ctx } = setup(canvas, rows * cell + 12);
+  const gap = cell > 14 ? 3 : cell > 7 ? 2 : 1;
   const size = cell - gap;
-  const rad = size > 8 ? 3 : 0;
-  const pulse = 0.75 + 0.25 * Math.sin(t / 180);
+  const rad = size > 10 ? 4 : size > 6 ? 2 : 0;
+  layout = { view: 'grid', cell, cols, padX, padY: 6, n };
 
   for (const p of pieces) {
-    const x = (p.i % cols) * cell, y = Math.floor(p.i / cols) * cell;
-    ctx.fillStyle = COLORS.pend;
-    roundRect(ctx, x, y, size, size, rad); ctx.fill();
-    let frac = 0, color = null;
-    if (p.state === PIECE.DONE) { frac = 1; color = COLORS.done; }
-    else if (p.state === PIECE.ACTIVE) {
-      frac = p.size ? p.got / p.size : 0.5;
-      color = `hsl(${hue(p.conn)} 90% ${55 * pulse + 15}%)`;
-    } else if (p.state === PIECE.ERROR) { frac = 1; color = COLORS.err; }
-    if (color && frac > 0) {
-      ctx.fillStyle = color;
-      ctx.save(); roundRect(ctx, x, y, size, size, rad); ctx.clip();
+    const x = padX + (p.i % cols) * cell, y = 6 + Math.floor(p.i / cols) * cell;
+    rr(ctx, x, y, size, size, rad);
+    ctx.fillStyle = C.pend; ctx.fill();
+    if (p.state === PIECE.PENDING) continue;
+
+    const frac = p.state === PIECE.ACTIVE ? (p.size ? p.got / p.size : 0.5) : 1;
+    ctx.save(); rr(ctx, x, y, size, size, rad); ctx.clip();
+    if (p.state === PIECE.DONE) {
+      ctx.fillStyle = doneGradient(ctx, x, y, size, size);
+      ctx.fillRect(x, y, size, size);
+      const age = t - (p.doneAt ?? -1e9);
+      if (age < 900) { // completion flash
+        ctx.fillStyle = `rgba(255,255,255,${0.75 * (1 - age / 900)})`;
+        ctx.fillRect(x, y, size, size);
+      }
+    } else if (p.state === PIECE.ACTIVE) {
+      ctx.fillStyle = activeColor(p.conn, t);
       ctx.fillRect(x, y, size * frac, size);
-      ctx.restore();
+      // moving sheen on the unfinished part
+      if (size > 8) {
+        const sx = x + ((t / 8 + p.i * 13) % (size * 2)) - size * 0.5;
+        const g = ctx.createLinearGradient(sx, 0, sx + size * 0.5, 0);
+        g.addColorStop(0, 'rgba(255,255,255,0)'); g.addColorStop(.5, 'rgba(255,255,255,.18)'); g.addColorStop(1, 'rgba(255,255,255,0)');
+        ctx.fillStyle = g; ctx.fillRect(x + size * frac, y, size * (1 - frac), size);
+      }
+    } else {
+      ctx.fillStyle = C.err; ctx.globalAlpha = 0.55 + 0.45 * Math.sin(t / 120); ctx.fillRect(x, y, size, size);
+    }
+    ctx.restore();
+    if (p.state === PIECE.ACTIVE) { // soft glow ring
+      ctx.strokeStyle = `hsla(${hue(p.conn)} 95% 70% / .8)`; ctx.lineWidth = 1;
+      rr(ctx, x + .5, y + .5, size - 1, size - 1, rad); ctx.stroke();
     }
   }
 }
 
-/** One-dimensional map of the file: left edge is byte 0, right edge is the last byte. */
-export function drawStrip(canvas, pieces, total, t) {
-  const { ctx, w, h } = setup(canvas, 22);
-  if (!total) return;
-  ctx.fillStyle = COLORS.pend; ctx.fillRect(0, 0, w, h);
-  const pulse = 0.75 + 0.25 * Math.sin(t / 180);
-  for (const p of pieces) {
-    if (p.state === PIECE.PENDING) continue;
-    const x = (p.start / total) * w;
-    const fw = Math.max(1, (p.size / total) * w);
-    const frac = p.state === PIECE.ACTIVE ? p.got / p.size : 1;
-    ctx.fillStyle = p.state === PIECE.DONE ? COLORS.done
-      : p.state === PIECE.ERROR ? COLORS.err : `hsl(${hue(p.conn)} 90% ${55 * pulse + 15}%)`;
-    ctx.fillRect(x, 0, Math.max(1, fw * frac), h);
+// ---------------------------------------------------------------- timeline (gantt)
+export function drawTimeline(canvas, dl, t) {
+  const conns = dl ? dl.connections : 1;
+  const rowH = 20, top = 6, axisH = 22, left = 34;
+  const { ctx, w, h } = setup(canvas, top + conns * rowH + axisH);
+  const tl = dl?.timeline ?? [];
+  layout = { view: 'timeline', rowH, top, left, conns, w, tl, t0: 0, span: 1 };
+  ctx.font = FONT; ctx.textBaseline = 'middle';
+  for (let c = 0; c < conns; c++) {
+    const y = top + c * rowH;
+    if (c % 2 === 0) { ctx.fillStyle = 'rgba(255,255,255,.025)'; ctx.fillRect(0, y, w, rowH); }
+    ctx.fillStyle = `hsl(${hue(c)} 90% 65%)`; ctx.fillText(`#${c + 1}`, 8, y + rowH / 2);
+  }
+  if (!tl.length) { ctx.fillStyle = C.text; ctx.textAlign = 'center'; ctx.fillText('Start the download to see each connection over time', w / 2, h / 2); ctx.textAlign = 'left'; return; }
+
+  const now = dl.status === 'downloading' ? performance.now() : (dl.tEnd ?? performance.now());
+  const t0 = tl[0].t0, span = Math.max(1000, now - t0);
+  layout.t0 = t0; layout.span = span;
+  const X = (ms) => left + ((ms - t0) / span) * (w - left - 8);
+
+  // axis
+  const step = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600].find((s) => (span / 1000) / s <= 10) ?? 3600;
+  ctx.fillStyle = C.text; ctx.strokeStyle = C.grid; ctx.lineWidth = 1;
+  for (let s = 0; s * 1000 <= span; s += step) {
+    const x = Math.round(X(t0 + s * 1000)) + .5;
+    ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, top + conns * rowH); ctx.stroke();
+    ctx.fillText(s >= 60 ? `${Math.floor(s / 60)}m${s % 60 ? ' ' + (s % 60) + 's' : ''}` : `${s}s`, x + 3, h - axisH / 2 + 2);
+  }
+  for (const e of tl) {
+    const x0 = X(e.t0), x1 = X(e.t1 ?? now);
+    const y = top + e.conn * rowH + 3, bh = rowH - 6;
+    const bw = Math.max(1.5, x1 - x0 - 1);
+    rr(ctx, x0, y, bw, bh, bw > 6 ? 3 : 0);
+    ctx.fillStyle = e.t1 == null ? activeColor(e.conn, t, 62) : e.ok ? `hsl(${hue(e.conn)} 75% 52%)` : C.err;
+    ctx.fill();
   }
 }
 
-export function drawSpark(canvas, history) {
-  const { ctx, w, h } = setup(canvas, 48);
-  if (history.length < 2) return;
-  const max = Math.max(...history, 1);
-  ctx.beginPath();
-  history.forEach((v, i) => {
-    const x = (i / (history.length - 1)) * w, y = h - 3 - (v / max) * (h - 8);
-    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
-  });
-  ctx.strokeStyle = '#5b8cff'; ctx.lineWidth = 2; ctx.stroke();
-  ctx.lineTo(w, h); ctx.lineTo(0, h); ctx.closePath();
-  const g = ctx.createLinearGradient(0, 0, 0, h);
-  g.addColorStop(0, 'rgba(91,140,255,.35)'); g.addColorStop(1, 'rgba(91,140,255,0)');
-  ctx.fillStyle = g; ctx.fill();
+export function hitGrid(x, y, pieces) {
+  if (layout.view !== 'grid') return null;
+  const c = Math.floor((x - layout.padX) / layout.cell), r = Math.floor((y - layout.padY) / layout.cell);
+  if (c < 0 || c >= layout.cols || r < 0) return null;
+  return pieces[r * layout.cols + c] ?? null;
 }
 
-function roundRect(ctx, x, y, w, h, r) {
-  ctx.beginPath();
-  if (r) ctx.roundRect(x, y, w, h, r); else ctx.rect(x, y, w, h);
+export function hitTimeline(x, y) {
+  if (layout.view !== 'timeline') return null;
+  const { top, rowH, left, w, tl, t0, span, conns } = layout;
+  const c = Math.floor((y - top) / rowH);
+  if (c < 0 || c >= conns || x < left) return null;
+  const ms = t0 + ((x - left) / (w - left - 8)) * span;
+  for (let i = tl.length - 1; i >= 0; i--) {
+    const e = tl[i];
+    if (e.conn === c && ms >= e.t0 - span * 0.004 && ms <= (e.t1 ?? Infinity) + span * 0.004) return e;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------- file map strip
+export function drawStrip(canvas, pieces, total, t) {
+  const { ctx, w, h } = setup(canvas, 34);
+  const pad = 6, bw = w - pad * 2, by = 6, bh = h - 12;
+  rr(ctx, pad, by, bw, bh, 6); ctx.fillStyle = C.pend; ctx.fill();
+  if (!total) return;
+  ctx.save(); rr(ctx, pad, by, bw, bh, 6); ctx.clip();
+  for (const p of pieces) {
+    if (p.state === PIECE.PENDING) continue;
+    const x = pad + (p.start / total) * bw;
+    const fw = Math.max(1, (p.size / total) * bw);
+    const frac = p.state === PIECE.ACTIVE ? p.got / p.size : 1;
+    ctx.fillStyle = p.state === PIECE.DONE ? doneGradient(ctx, 0, by, 0, bh) : p.state === PIECE.ERROR ? C.err : activeColor(p.conn, t);
+    ctx.fillRect(x, by, Math.max(1, fw * frac) + 0.5, bh);
+    if (p.state === PIECE.ACTIVE) { // write head
+      ctx.fillStyle = 'rgba(255,255,255,.9)'; ctx.fillRect(x + fw * frac - 1, by, 2, bh);
+    }
+  }
+  ctx.restore();
+  ctx.strokeStyle = 'rgba(255,255,255,.12)'; ctx.lineWidth = 1;
+  for (let i = 1; i < 4; i++) { const x = Math.round(pad + (bw * i) / 4) + .5; ctx.beginPath(); ctx.moveTo(x, by + bh - 5); ctx.lineTo(x, by + bh); ctx.stroke(); }
+}
+
+// ---------------------------------------------------------------- throughput chart
+export function drawSpark(canvas, history, fmt) {
+  const { ctx, w, h } = setup(canvas, 120);
+  const L = 62, T = 10, B = 18, R = 10;
+  const cw = w - L - R, ch = h - T - B;
+  ctx.font = FONT; ctx.textBaseline = 'middle';
+  const peak = Math.max(...history, 1);
+  const nice = niceMax(peak);
+  ctx.strokeStyle = C.grid; ctx.fillStyle = C.text; ctx.lineWidth = 1;
+  for (let i = 0; i <= 3; i++) {
+    const y = Math.round(T + (ch * i) / 3) + .5;
+    ctx.beginPath(); ctx.moveTo(L, y); ctx.lineTo(w - R, y); ctx.stroke();
+    ctx.textAlign = 'right'; ctx.fillText(fmt(nice * (1 - i / 3)) + '/s', L - 8, y);
+  }
+  ctx.textAlign = 'left';
+  if (history.length < 2) { ctx.fillText('waiting for data…', L + 10, T + ch / 2); return; }
+  const pts = history.map((v, i) => [L + (i / (history.length - 1)) * cw, T + ch - (v / nice) * ch]);
+  const path = () => {
+    ctx.beginPath(); ctx.moveTo(...pts[0]);
+    for (let i = 1; i < pts.length; i++) { const mx = (pts[i - 1][0] + pts[i][0]) / 2; ctx.bezierCurveTo(mx, pts[i - 1][1], mx, pts[i][1], ...pts[i]); }
+  };
+  path(); ctx.lineTo(L + cw, T + ch); ctx.lineTo(L, T + ch); ctx.closePath();
+  const g = ctx.createLinearGradient(0, T, 0, T + ch);
+  g.addColorStop(0, 'rgba(91,140,255,.45)'); g.addColorStop(1, 'rgba(91,140,255,0)');
+  ctx.fillStyle = g; ctx.fill();
+  path(); ctx.strokeStyle = '#7ba2ff'; ctx.lineWidth = 2; ctx.stroke();
+  const [lx, ly] = pts[pts.length - 1];
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(lx, ly, 3.5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = C.text; ctx.textAlign = 'left'; ctx.fillText(`last ${Math.round(history.length / 2)}s`, L, h - 6);
+}
+
+function niceMax(v) {
+  const p = 10 ** Math.floor(Math.log10(v));
+  const m = v / p;
+  return ([1, 1.2, 1.5, 2, 3, 4, 5, 7.5, 10].find((k) => m <= k * 1.0001) ?? 10) * p;
 }

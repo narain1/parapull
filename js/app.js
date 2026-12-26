@@ -65,8 +65,8 @@ function showJob() {
   $('fname').textContent = info.name;
   $('meta').innerHTML = [
     chip(fmtBytes(info.size)), chip(info.type.split(';')[0]),
-    info.ranges ? chip('range requests', 'good') : chip('no range support: 1 connection', 'warn'),
-    info.size == null ? chip('size unknown', 'warn') : chip(`${preview.length} piece${preview.length > 1 ? 's' : ''}`),
+    info.ranges ? chip(`parallel ranges · size via ${info.sizeSource}`, 'good') : chip('no range support: 1 connection', 'warn'),
+    info.size == null ? chip('size unknown (hidden by CORS)', 'warn') : chip(`${preview.length} piece${preview.length > 1 ? 's' : ''}`),
   ].join('');
   $('start').classList.remove('hidden');
   $('start').textContent = supportsDisk() ? 'Choose folder & start' : 'Start';

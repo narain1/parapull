@@ -14,27 +14,65 @@ function buildInit(req, extra = {}) {
     credentials: 'omit', cache: 'no-store', signal: extra.signal };
 }
 
-/** Ask the server for size, range support and filename. Uses a 1-byte ranged GET. */
+async function rangeStatus(req, n, signal) {
+  try {
+    const r = await fetch(req.url, buildInit(req, { range: `bytes=${n}-${n}`, signal }));
+    r.body?.cancel().catch(() => {});
+    return r.status;
+  } catch (e) {
+    if (signal?.aborted) throw e;
+    return 0; // e.g. a 416 without CORS headers shows up as a network error
+  }
+}
+
+/** Size from a plain GET's Content-Length (a CORS-safelisted header). Body is cancelled unread. */
+async function sizeFromContentLength(req, signal) {
+  try {
+    const r = await fetch(req.url, buildInit(req, { signal }));
+    r.body?.cancel().catch(() => {});
+    const n = Number(r.headers.get('content-length'));
+    return r.ok && n > 0 ? n : null;
+  } catch (e) { if (signal?.aborted) throw e; return null; }
+}
+
+/** Last resort: find the last readable byte by probing 1-byte ranges (doubling, then bisection). */
+async function sizeByProbing(req, signal) {
+  if (await rangeStatus(req, 0, signal) !== 206) return null;
+  let lo = 0, hi = 1;
+  while (hi < 2 ** 42 && await rangeStatus(req, hi, signal) === 206) { lo = hi; hi *= 2; }
+  if (hi >= 2 ** 42) return null;
+  while (hi - lo > 1) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (await rangeStatus(req, mid, signal) === 206) lo = mid; else hi = mid;
+  }
+  return lo + 1;
+}
+
+/** Ask the server for size, range support and filename. */
 export async function probe(req, signal) {
   const res = await fetch(req.url, buildInit(req, { range: 'bytes=0-0', signal }));
   res.body?.cancel().catch(() => {});
   if (!res.ok) throw new Error(`Server answered ${res.status} ${res.statusText}`);
-  let size = null, ranges = false;
-  if (res.status === 206) {
-    const m = /\/(\d+)\s*$/.exec(res.headers.get('content-range') || '');
-    if (m) { size = Number(m[1]); ranges = true; }
-  } else {
-    const len = res.headers.get('content-length');
-    if (len) size = Number(len);
-  }
-  const name = req.filename
-    || filenameFromDisposition(res.headers.get('content-disposition'))
-    || filenameFromUrl(res.url || req.url);
-  return {
-    size, ranges, finalUrl: res.url || req.url,
-    type: res.headers.get('content-type') || 'application/octet-stream',
-    name: sanitizeFilename(name),
+  const name = req.filename || filenameFromDisposition(res.headers.get('content-disposition')) || filenameFromUrl(res.url || req.url);
+  const out = {
+    size: null, ranges: false, finalUrl: res.url || req.url, sizeSource: 'unknown',
+    type: res.headers.get('content-type') || 'application/octet-stream', name: sanitizeFilename(name),
   };
+  if (res.status !== 206) {
+    // Server ignored Range and sent the whole file: single connection, size from Content-Length if exposed.
+    const len = Number(res.headers.get('content-length'));
+    if (len > 0) { out.size = len; out.sizeSource = 'content-length'; }
+    return out;
+  }
+  // A 206 proves range support, even if the total size is hidden by CORS.
+  const m = /\/(\d+)\s*$/.exec(res.headers.get('content-range') || '');
+  let size = m ? Number(m[1]) : null, source = 'content-range';
+  if (size == null) { size = await sizeFromContentLength(req, signal); source = 'content-length'; }
+  // Sanity check: last byte readable, byte after it not.
+  if (size != null && !(await rangeStatus(req, size - 1, signal) === 206 && await rangeStatus(req, size, signal) !== 206)) size = null;
+  if (size == null) { size = await sizeByProbing(req, signal); source = 'probing'; }
+  if (size != null) Object.assign(out, { size, ranges: true, sizeSource: source });
+  return out;
 }
 
 export function planPieces(size, ranges, pieceSize) {

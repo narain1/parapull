@@ -21,18 +21,20 @@ assert.throws(() => parseInput('curl'));
 const data = crypto.randomBytes(5_000_003);
 let failOnce = true;
 const srv = http.createServer((q, s) => {
+  const mode = q.url.slice(1); // '' | 'hidecr' (Content-Range hidden) | 'hideall' (also no Content-Length)
   s.setHeader('Access-Control-Allow-Origin', '*');
   s.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Content-Disposition');
   s.setHeader('Content-Disposition', 'attachment; filename="my file.bin"');
   const m = /bytes=(\d+)-(\d+)/.exec(q.headers.range || '');
-  if (!m) { s.writeHead(200, { 'Content-Length': data.length }); return s.end(data); }
+  if (!m) { s.writeHead(200, mode === 'hideall' ? {} : { 'Content-Length': data.length }); return s.end(data); }
   const a = +m[1], b = Math.min(+m[2], data.length - 1);
+  if (a >= data.length) { s.writeHead(416); return s.end(); }
   if (a === 1_048_576 && failOnce) { failOnce = false; s.destroy(); return; }
-  s.writeHead(206, { 'Content-Range': `bytes ${a}-${b}/${data.length}`, 'Content-Length': b - a + 1 });
+  s.writeHead(206, { ...(mode ? {} : { 'Content-Range': `bytes ${a}-${b}/${data.length}` }), 'Content-Length': b - a + 1 });
   s.end(data.subarray(a, b + 1));
 });
 await new Promise((res) => srv.listen(0, res));
-const url = `http://127.0.0.1:${srv.address().port}/x`;
+const url = `http://127.0.0.1:${srv.address().port}/`;
 
 class MemStorage {
   parts = new Map(); label = 'mem';
@@ -66,6 +68,21 @@ const dl2 = new Downloader({ req, info, storage: st2, connections: 2, pieceSize:
 await dl2.start();
 assert.equal(dl2.status, 'done', dl2.error);
 assert.ok(st2.out.equals(data));
+
+// size hidden by CORS: must still be found and still parallelize
+for (const mode of ['hidecr', 'hideall']) {
+  const r2 = { url: `${url}${mode}`, headers: {}, warnings: [] };
+  const i2 = await probe(r2);
+  assert.equal(i2.size, data.length, mode);
+  assert.equal(i2.ranges, true, mode);
+  const s3 = new MemStorage();
+  const d3 = new Downloader({ req: r2, info: i2, storage: s3, connections: 4, pieceSize: 1 << 20 });
+  await d3.start();
+  assert.equal(d3.status, 'done', d3.error);
+  assert.ok(s3.out.equals(data), mode);
+  assert.equal(d3.pieces.length, 5, mode);
+  console.log(mode, 'via', i2.sizeSource);
+}
 
 srv.close();
 console.log('all tests passed');

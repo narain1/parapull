@@ -233,6 +233,7 @@ export function drawSpark(canvas, history, fmt) {
   const L = 62, T = 10, B = 18, R = 10;
   const cw = w - L - R, ch = h - T - B;
   ctx.font = FONT; ctx.textBaseline = 'middle';
+  if (history.length < 2) { ctx.fillStyle = C.text; ctx.fillText('waiting for data…', L + 10, T + ch / 2); return; }
   const peak = Math.max(...history, 1);
   const nice = niceMax(peak);
   ctx.strokeStyle = C.grid; ctx.fillStyle = C.text; ctx.lineWidth = 1;

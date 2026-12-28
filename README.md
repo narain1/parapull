@@ -18,10 +18,14 @@ The visualizer shows one cell per piece (fills as bytes arrive, colored per conn
 
 ## HLS (`.m3u8`) streams
 
-- Master playlists show a **quality** picker (resolution, bitrate, frame rate, codecs) and an **audio** picker when audio is a separate track.
-- Segments download in parallel over the same connection pool. AES-128 encrypted streams are decrypted locally with WebCrypto. Byte-range segments and fMP4 (`EXT-X-MAP`) are supported.
-- Output: MPEG-TS streams become one `.ts` file; fMP4 streams become `.mp4`. Separate audio is saved as a second file (`name.audio.m4a`); the app shows the `ffmpeg -c copy` command to join them.
-- Not supported: live streams (no `#EXT-X-ENDLIST`), DRM (SAMPLE-AES / FairPlay / Widevine), subtitles.
+- Master playlists show a **quality** picker (resolution, bitrate, frame rate, codecs) and an **audio** picker when audio is a separate track (the `DEFAULT=YES` rendition is preselected).
+- **Format probing:** many servers hide the real segment format (TS served as `.png`/`.jpg`, fake extensions, missing content types). Before downloading, Parapull fetches the init segment and first segment of each track and identifies the container and codecs from the bytes, like `ffprobe`: MPEG-TS (stream types from the PMT), fMP4/MP4 (`hdlr`/`stsd`), ADTS AAC, MP3, AC-3/E-AC-3, ID3-prefixed packed audio.
+- **PNG-wrapped segments:** media hidden in a PNG, either in `prVt` chunks or appended after `IEND`, is unwrapped before and after decryption.
+- **AES-128** (identity key) is decrypted locally with WebCrypto. IV from `EXT-X-KEY` or the media sequence number. The checks match the reference script: key URI present and HTTP(S), IV is hex of at most 128 bits, key is 16 bytes, ciphertext is a non-empty multiple of 16, PKCS#7 padding is valid, encrypted `EXT-X-MAP` needs an explicit IV. SAMPLE-AES and DRM are rejected with a clear error.
+- Byte-range segments and fMP4 (`EXT-X-MAP`) are supported. Live playlists and playlists with no segments are rejected.
+- **Output:**
+  - **MP4 (default):** after downloading, the tracks are remuxed in the browser with ffmpeg.wasm, the same as `ffmpeg -map 0:v:0 -map 1:a:0 (or 0:a:0) -c copy -movflags +faststart -shortest`. It requires video in the main track and audio in the audio track or the main track; otherwise it explains which playlist to use. The output is checked to contain both. ffmpeg.wasm (~31 MB) is loaded from jsDelivr only when needed. The output is built in memory, so very large files (over ~1.5 GB) may need "Original streams".
+  - **Original streams:** segments are joined as delivered (`.ts`, `.mp4`, `.aac`, …, extension chosen from the probed format); separate audio becomes a second file.
 
 ## Save as
 

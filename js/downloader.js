@@ -1,5 +1,5 @@
 import { partName } from './storage.js';
-import { decrypt } from './hls.js';
+import { processSegment } from './hls.js';
 import { filenameFromDisposition, filenameFromUrl, sanitizeFilename } from './parse.js';
 
 // CONNECTING = request sent, no byte received yet (queued by the browser, or the server is slow to answer).
@@ -186,6 +186,16 @@ export class Downloader {
       this.merge = { done: 0, total: this.pieces.length };
       this.#tick();
       const outs = this.outputs ?? [{ name: this.info.name, pieces: this.sorted().map((p) => p.i) }];
+      if (this.finalize) { // e.g. remux with ffmpeg.wasm; parts are handed over as disk-backed Blobs
+        this.merge = { done: 0, total: 100, label: 'muxing' }; this.#tick();
+        const blobs = await Promise.all(outs.map((o) => this.storage.partsBlob(o.pieces.map(partName))));
+        const r = await this.finalize(blobs, outs, (frac) => { this.merge = { done: Math.round(frac * 100), total: 100, label: 'muxing' }; this.#tick(); });
+        if (!this.keepParts) await this.storage.cleanup();
+        this.savedTo = r.where;
+        this.status = 'done';
+        this.#tick();
+        return;
+      }
       const where = [];
       let base = 0;
       for (const [k, o] of outs.entries()) {
@@ -285,7 +295,7 @@ export class Downloader {
         if (range && res.status !== 206) throw new Error('Server ignored the Range request');
         if (p.size == null) p.expect = Number(res.headers.get('content-length')) || null;
         w = await this.storage.writePart(partName(p.i));
-        const enc = p.key ? [] : null; // AES-128 segments are decrypted whole, after download
+        const enc = this.hls ? [] : null; // HLS segments are buffered whole: PNG unwrap + AES-128 decrypt
         const reader = res.body.getReader();
         for (;;) {
           const { done, value } = await reader.read();
@@ -301,7 +311,7 @@ export class Downloader {
           if (p.size != null && p.got >= p.size) { reader.cancel().catch(() => {}); break; }
         }
         if (p.size != null && p.got !== p.size) throw new Error(`Short read: ${p.got}/${p.size} bytes`);
-        if (enc) await w.write(await decrypt(await new Blob(enc).arrayBuffer(), p.key, p.seq, this.req.headers, ctl.signal));
+        if (enc) await w.write(await processSegment(new Uint8Array(await new Blob(enc).arrayBuffer()), p, this.req.headers, ctl.signal));
         await w.close();
         p.state = PIECE.DONE; p.size ??= p.got;
         tl.t1 = p.doneAt = performance.now(); tl.ok = true;

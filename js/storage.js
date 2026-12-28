@@ -22,6 +22,11 @@ class Base {
       return expected == null ? (f.size > 0 ? f.size : null) : f.size === expected ? f.size : null;
     } catch { return null; }
   }
+  /** All parts as one disk-backed Blob (nothing is read into memory). */
+  async partsBlob(names) {
+    return new Blob(await Promise.all(names.map(async (n) => (await this.parts.getFileHandle(n)).getFile())));
+  }
+
   async writePart(name) {
     const fh = await this.parts.getFileHandle(name, { create: true });
     const w = await fh.createWritable({ keepExistingData: false });
@@ -60,6 +65,12 @@ export class DiskStorage extends Base {
     return { where: `${this.root.name}/${finalName}` };
   }
 
+  async writeFinal(name, data) {
+    const w = await (await this.root.getFileHandle(name, { create: true })).createWritable({ keepExistingData: false });
+    await w.write(data); await w.close();
+    return { where: `${this.root.name}/${name}` };
+  }
+
   async cleanup() {
     await this.root.removeEntry(this.partsDirName, { recursive: true }).catch(() => {});
   }
@@ -86,6 +97,14 @@ export class OpfsStorage extends Base {
     const a = Object.assign(document.createElement('a'), { href: url, download: finalName });
     document.body.append(a); a.click(); a.remove();
     setTimeout(async () => { URL.revokeObjectURL(url); if (cleanup) await this.cleanup(); }, 5 * 60_000);
+    return { where: 'your browser downloads' };
+  }
+
+  async writeFinal(name, data) {
+    const url = URL.createObjectURL(new Blob([data]));
+    const a = Object.assign(document.createElement('a'), { href: url, download: name });
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5 * 60_000);
     return { where: 'your browser downloads' };
   }
 
@@ -126,6 +145,12 @@ export class SaveAsStorage extends Base {
       await out.close();
     } catch (e) { await out.abort().catch(() => {}); throw e; }
     if (!keepParts && cleanup) await this.cleanup();
+    return { where: this.handle.name };
+  }
+
+  async writeFinal(_name, data) {
+    const w = await this.handle.createWritable({ keepExistingData: false });
+    await w.write(data); await w.close();
     return { where: this.handle.name };
   }
 

@@ -2,7 +2,9 @@ import { parseInput, sanitizeFilename } from './parse.js';
 import { probe, Downloader, planPieces, PIECE } from './downloader.js';
 import { createStorage, supportsDisk, supportsSaveAs, SaveAsStorage } from './storage.js';
 import { drawGrid, drawTimeline, drawStrip, drawSpark, hitGrid, hitTimeline, hue } from './viz.js';
-import { isM3u8Url, isM3u8Type, loadHls, loadMedia, planHls, containerOf, defaultHlsName } from './hls.js';
+import { isM3u8Url, isM3u8Type, loadHls, loadMedia, planHls, containerOf, defaultHlsName, fetchResource, processSegment } from './hls.js';
+import { probeMedia, kinds, describe, isPng } from './probe.js';
+import { muxToMp4, loadFfmpeg, MUX_LIMIT } from './mux.js';
 
 const $ = (id) => document.getElementById(id);
 const fmtBytes = (n) => {
@@ -111,18 +113,72 @@ async function setMedia(media, variant, audioMedia = null) {
   if (media.live) throw new Error('This is a live stream (no #EXT-X-ENDLIST). Only finished (VOD) streams can be downloaded.');
   if (!media.segments.length) throw new Error('The playlist has no segments.');
   Object.assign(hls, { media, variant, audioMedia });
-  hls.container = containerOf(media, false);
-  hls.audioContainer = audioMedia ? containerOf(audioMedia, true) : null;
   hls.estimate = variant?.bandwidth ? (variant.bandwidth * media.duration) / 8 : null;
-  const stem = ($('saveas').value.trim() || info.name).replace(EXT, '');
-  $('saveas').value = `${sanitizeFilename(stem)}.${hls.container}`;
+  // Playlists often hide the real format (".jpg" TS segments, PNG wrappers), so look at the bytes.
+  $('probe-info').textContent = 'Probing segment format…';
+  hls.probe = { video: await probeTrack(media), audio: audioMedia ? await probeTrack(audioMedia) : null };
+  hls.container = hls.probe.video?.ext ?? containerOf(media, false);
+  hls.audioContainer = audioMedia ? hls.probe.audio?.ext ?? containerOf(audioMedia, true) : null;
+  showProbe();
+  applyExtension();
   rebuildHlsPlan();
 }
+
+/** Fetch the init segment (if any) and the first segment, unwrap/decrypt them, and identify the format. */
+async function probeTrack(media) {
+  const first = media.segments[0];
+  try {
+    let init = null;
+    if (first.map) {
+      init = await processSegment(await fetchResource(first.map.uri, first.map.range, req.headers), { key: first.map.key, seq: 0, url: first.map.uri }, req.headers);
+    }
+    const raw = await fetchResource(first.uri, first.range, req.headers);
+    const seg = await processSegment(raw, { key: first.key, seq: first.seq, url: first.uri }, req.headers);
+    const r = probeMedia(seg, init);
+    r.wrapped ||= isPng(raw);
+    if (r.container === 'unknown') log(`Unrecognised segment format in ${first.uri} (first bytes: ${[...seg.slice(0, 8)].map((x) => x.toString(16).padStart(2, '0')).join(' ')})`);
+    return r;
+  } catch (e) {
+    log(`Could not probe ${first.uri}: ${e.message}`);
+    return null;
+  }
+}
+
+/** The checks the MP4 output needs: video in the main track, audio in the audio track or the main one. */
+function muxProblem() {
+  const v = hls.probe?.video, a = hls.probe?.audio;
+  if (!v) return null; // unknown: let ffmpeg decide
+  if (!kinds(v).has('video')) {
+    return 'The selected playlist contains no video stream (it may be audio-only). Use the master M3U8 URL from the same video\'s network requests so the downloader can select video and its paired audio.';
+  }
+  const audioKinds = hls.audioMedia ? kinds(a ?? { streams: [{ type: 'audio' }] }) : kinds(v);
+  if (!audioKinds.has('audio')) {
+    return 'The selected playlist contains no audio stream. Use the master M3U8 URL so the downloader can select the paired audio rendition. MP4 output requires both video and audio.';
+  }
+  return null;
+}
+
+function showProbe() {
+  const p = hls.probe, rows = [];
+  rows.push(`<b>Video track:</b> ${p.video ? esc(describe(p.video)) : 'could not probe'}`);
+  if (hls.audioMedia) rows.push(`<b>Audio track:</b> ${p.audio ? esc(describe(p.audio)) : 'could not probe'}`);
+  const prob = muxProblem();
+  if (prob) rows.push(`<span class="bad">${$('outmode').value === 'mp4' ? '' : 'Note: '}${esc(prob)}</span>`);
+  $('probe-info').innerHTML = rows.join('<br>');
+}
+
+function outExt() { return $('outmode').value === 'mp4' ? 'mp4' : hls.container; }
+function applyExtension() {
+  const stem = ($('saveas').value.trim() || info.name).replace(EXT, '');
+  $('saveas').value = `${sanitizeFilename(stem)}.${outExt()}`;
+}
+$('outmode').onchange = () => { if (!hls || dl) return; applyExtension(); rebuildHlsPlan(); showProbe(); renderMeta(); };
 
 function rebuildHlsPlan() {
   const name = finalName();
   const tracks = [{ media: hls.media, name }];
   if (hls.audioMedia) tracks.push({ media: hls.audioMedia, name: `${name.replace(EXT, '')}.audio.${hls.audioContainer}` });
+  if ($('outmode').value === 'raw' && hls.audioMedia) tracks[0].name = `${name.replace(EXT, '')}.${hls.container}`;
   hls.plan = planHls(tracks);
   preview = hls.plan.pieces;
 }
@@ -138,7 +194,7 @@ $('variant').onchange = $('audio').onchange = async () => {
 /** Name to save under: the "Save as" text, with the stream's extension added for HLS if missing. */
 function finalName() {
   let n = sanitizeFilename($('saveas').value.trim() || info.name);
-  if (hls && !EXT.test(n)) n += `.${hls.container}`;
+  if (hls && !EXT.test(n)) n += `.${outExt()}`;
   return n;
 }
 $('saveas').onchange = () => { if (hls && !dl) rebuildHlsPlan(); };
@@ -169,7 +225,7 @@ $('piece').onchange = $('conns').onchange = () => { if (info && !dl) rebuildPrev
 
 function renderMeta() {
   $('map-note').textContent = hls ? 'segments in playback order' : 'left = first byte, right = last byte';
-  $('pieces-label').textContent = hls ? 'Segments' : 'Pieces';
+  $('pieces-label').textContent = $('pieces-head').textContent = hls ? 'Segments' : 'Pieces';
   const conns = chip(`${effectiveConns()} connections${info.protocol ? ' · ' + info.protocol : ''}`);
   if (hls) {
     const segs = hls.media.segments.length + (hls.audioMedia?.segments.length ?? 0);
@@ -178,12 +234,17 @@ function renderMeta() {
       hls.variant?.height ? chip(`${hls.variant.height}p`) : '',
       chip(fmtTime(hls.media.duration)),
       chip(`${segs} segments`),
-      chip(hls.container.toUpperCase() + (hls.audioMedia ? ` + ${hls.audioContainer.toUpperCase()} audio` : '')),
+      chip((hls.probe?.video?.wrapped ? 'PNG-wrapped ' : '') + hls.container.toUpperCase() + (hls.audioMedia ? ` + ${hls.audioContainer.toUpperCase()} audio` : '')),
+      $('outmode').value === 'mp4' ? chip('→ MP4', 'good') : '',
       hls.estimate ? chip(`≈ ${fmtBytes(hls.estimate)}`) : '',
       hls.media.encrypted ? chip('AES-128 · decrypted locally', 'warn') : '',
       conns,
     ].join('');
-    $('hls-note').textContent = hls.audioMedia
+    const muxing = $('outmode').value === 'mp4';
+    $('hls-note').textContent = muxing
+      ? `After downloading, the ${hls.audioMedia ? 'video and audio tracks are' : 'stream is'} remuxed into one MP4 in your browser with ffmpeg.wasm (stream copy, no re-encoding).` +
+        (hls.estimate > MUX_LIMIT ? ' This stream is large; if the remux runs out of memory, choose "Original streams".' : '')
+      : hls.audioMedia
       ? `Audio is a separate track in this stream, so you get two files. Combine them with: ffmpeg -i "${hls.plan.outputs[0].name}" -i "${hls.plan.outputs[1].name}" -c copy "${hls.plan.outputs[0].name.replace(EXT, '')}.joined.mp4"`
       : hls.container === 'ts' ? 'Segments are MPEG-TS and are joined into one .ts file. VLC, mpv and most TVs play it directly.' : '';
     $('hls-note').classList.toggle('hidden', !$('hls-note').textContent);
@@ -204,8 +265,10 @@ function showJob() {
   $('log').textContent = '';
   $('lanes').innerHTML = '';
   if (!hls) $('saveas').value = info.name;
-  $('quality').classList.toggle('hidden', !hls?.master);
-  $('variant').disabled = $('audio').disabled = $('saveas').disabled = false;
+  $('quality').classList.toggle('hidden', !hls);
+  $('variant-row').classList.toggle('hidden', !hls?.master);
+  if (!hls?.master) $('audio-row').classList.add('hidden');
+  $('variant').disabled = $('audio').disabled = $('saveas').disabled = $('outmode').disabled = false;
   rebuildPreview();
   const want = clamp($('conns').value, 1, 32, 8), eff = effectiveConns();
   if (eff < want) log(`Using ${eff} connections: ${info.protocol ? info.protocol + ' host' : 'this host does not reveal HTTP/2 support'}, and browsers send at most 6 requests at a time to an HTTP/1.1 host.`);
@@ -226,7 +289,9 @@ $('saveas-btn').onclick = () => begin(true);
 
 async function begin(saveAs) {
   if (dl && dl.status === 'paused') { dl.keepParts = $('keep').checked; return run(); }
-  if (saveAs && hls?.audioMedia) { notice('"Save as…" writes a single file, but this stream has separate audio. Use "Choose folder & start".'); return; }
+  const muxing = hls && $('outmode').value === 'mp4';
+  if (muxing && muxProblem()) { notice(muxProblem()); return; }
+  if (saveAs && hls?.audioMedia && !muxing) { notice('"Save as…" writes a single file, but this stream has separate audio. Choose MP4 output or use "Choose folder & start".'); return; }
   if (hls) rebuildHlsPlan();
   const name = finalName();
   let storage; // must happen inside this click: the pickers need a user gesture
@@ -242,7 +307,15 @@ async function begin(saveAs) {
     onLog: log,
   });
   dl.keepParts = $('keep').checked;
-  $('variant').disabled = $('audio').disabled = $('saveas').disabled = true;
+  if (muxing) {
+    const inputs = [`video.${hls.container}`, `audio.${hls.audioContainer}`];
+    dl.finalize = async (blobs, _outs, progress) => {
+      const data = await muxToMp4(blobs.map((blob, i) => ({ name: inputs[i], blob })), { onProgress: progress, onLog: log });
+      return storage.writeFinal(name, data);
+    };
+    loadFfmpeg(log).catch((e) => log(`ffmpeg.wasm failed to load: ${e.message}`)); // fetch while downloading
+  }
+  $('variant').disabled = $('audio').disabled = $('saveas').disabled = $('outmode').disabled = true;
   $('saveas-btn').classList.add('hidden');
   buildLanes(dl.connections);
   history = []; retries = 0; lastConnBytes = new Array(dl.connections).fill(0); connSpeed = new Array(dl.connections).fill(0);
@@ -382,7 +455,7 @@ function frame(t) {
   const speed = dl && dl.status === 'downloading' ? dl.speed() : 0;
   let pct = total ? Math.min(100, (downloaded / total) * 100) : 0;
   let status = dl ? dl.status : 'ready';
-  if (dl?.status === 'merging') { pct = 100; status = `merging ${dl.merge.done}/${dl.merge.total}`; }
+  if (dl?.status === 'merging') { pct = 100; status = dl.merge.label ? `${dl.merge.label} ${dl.merge.done}%` : `merging ${dl.merge.done}/${dl.merge.total}`; }
   if (dl?.status === 'done') pct = 100;
 
   $('ring').style.strokeDashoffset = String(100 - pct);

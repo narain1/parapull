@@ -2,6 +2,7 @@
 
 import { PIECE } from './downloader.js';
 import { sanitizeFilename, filenameFromUrl } from './parse.js';
+import { unwrapPng } from './probe.js';
 
 export const isM3u8Url = (url) => /\.m3u8?$/i.test(new URL(url).pathname);
 export const isM3u8Type = (type) => /mpegurl/i.test(type || '');
@@ -39,9 +40,8 @@ export function parsePlaylist(text, baseUrl) {
       const l = lines[i];
       if (l.startsWith('#EXT-X-STREAM-INF:')) {
         const a = parseAttrs(l.slice(18));
-        let j = i + 1;
-        while (j < lines.length && lines[j].startsWith('#')) j++;
-        if (j >= lines.length) break;
+        const j = i + 1;
+        if (j >= lines.length || lines[j].startsWith('#')) throw new Error('A variant in the master playlist is missing its URI.');
         const [w, h] = (a.RESOLUTION || '').split('x').map(Number);
         variants.push({
           uri: resolve(lines[j], baseUrl), bandwidth: Number(a['AVERAGE-BANDWIDTH'] || a.BANDWIDTH) || 0,
@@ -73,12 +73,19 @@ export function parsePlaylist(text, baseUrl) {
     else if (l.startsWith('#EXTINF:')) pendingDur = parseFloat(l.slice(8)) || 0;
     else if (l.startsWith('#EXT-X-KEY:')) {
       const a = parseAttrs(l.slice(11));
+      const keyformat = a.KEYFORMAT || 'identity';
       if (a.METHOD === 'NONE') key = null;
-      else if (a.METHOD === 'AES-128' && (!a.KEYFORMAT || a.KEYFORMAT === 'identity')) {
-        key = { uri: resolve(a.URI, baseUrl), iv: a.IV || null }; encrypted = true;
-      } else unsupported = `${a.METHOD}${a.KEYFORMAT ? ' (' + a.KEYFORMAT + ')' : ''}`;
+      else if (a.METHOD === 'AES-128' && keyformat === 'identity') {
+        if (!a.URI) throw new Error('AES-128 EXT-X-KEY is missing its URI.');
+        const uri = resolve(a.URI, baseUrl);
+        if (!/^https?:$/.test(new URL(uri).protocol)) throw new Error('AES-128 key URLs must use HTTP or HTTPS.');
+        if (a.IV != null && !/^0[xX][0-9a-fA-F]{1,32}$/.test(a.IV)) throw new Error('AES-128 IV must be a hexadecimal number of at most 128 bits.');
+        key = { uri, iv: a.IV || null }; encrypted = true;
+      } else unsupported = `METHOD=${a.METHOD}, KEYFORMAT=${keyformat}`;
     } else if (l.startsWith('#EXT-X-MAP:')) {
       const a = parseAttrs(l.slice(11));
+      if (!a.URI) throw new Error('EXT-X-MAP has no URI.');
+      if (key && !key.iv) throw new Error('AES-128 encrypted EXT-X-MAP requires an explicit IV.');
       const uri = resolve(a.URI, baseUrl);
       map = { uri, range: a.BYTERANGE ? parseByterange(a.BYTERANGE, 0) : null, key };
     } else if (l.startsWith('#EXT-X-BYTERANGE:')) {
@@ -91,8 +98,17 @@ export function parsePlaylist(text, baseUrl) {
       duration += pendingDur; pendingDur = 0;
     }
   }
-  if (unsupported) throw new Error(`This stream uses ${unsupported} encryption (DRM), which cannot be downloaded.`);
+  if (unsupported) throw new Error(`Unsupported HLS encryption: ${unsupported}. Only AES-128 with an identity key is supported; SAMPLE-AES/DRM is not.`);
+  if (!segments.length) throw new Error(`Playlist has no media segments: ${baseUrl}`);
   return { type: 'media', segments, duration, endList, encrypted };
+}
+
+/** Fetch one resource (optionally a byte range) as bytes. Used for probing the first segments. */
+export async function fetchResource(url, range, headers, signal) {
+  const h = { ...headers, ...(range ? { Range: `bytes=${range.start}-${range.end}` } : {}) };
+  const res = await fetch(url, { headers: h, credentials: 'omit', cache: 'no-store', signal });
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText} for ${url}`);
+  return new Uint8Array(await res.arrayBuffer());
 }
 
 export async function fetchText(url, headers, signal) {
@@ -171,7 +187,7 @@ export async function getKey(uri, headers, signal) {
       const res = await fetch(uri, { headers, credentials: 'omit', signal });
       if (!res.ok) throw new Error(`key ${res.status}`);
       const raw = await res.arrayBuffer();
-      if (raw.byteLength !== 16) throw new Error(`key is ${raw.byteLength} bytes, expected 16`);
+      if (raw.byteLength !== 16) throw new Error(`AES-128 key response must contain exactly 16 bytes (received ${raw.byteLength})`);
       return crypto.subtle.importKey('raw', raw, 'AES-CBC', false, ['decrypt']);
     })().catch((e) => { keyCache.delete(uri); throw e; }));
   }
@@ -191,6 +207,21 @@ export function ivFor(key, seq) {
 }
 
 export async function decrypt(buf, key, seq, headers, signal) {
+  if (!buf.byteLength || buf.byteLength % 16) throw new Error('AES-128 segment is empty or is not a multiple of 16 bytes');
   const k = await getKey(key.uri, headers, signal);
-  return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-CBC', iv: ivFor(key, seq) }, k, buf));
+  try {
+    return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-CBC', iv: ivFor(key, seq) }, k, buf));
+  } catch {
+    throw new Error('AES-128 decryption failed: invalid IV, key, or segment padding');
+  }
+}
+
+/** Segment bytes as served -> playable media: strip a PNG disguise, decrypt, strip again. */
+export async function processSegment(bytes, piece, headers, signal) {
+  let data = unwrapPng(bytes);
+  if (piece.key) {
+    try { data = unwrapPng(await decrypt(data, piece.key, piece.seq, headers, signal)); }
+    catch (e) { throw new Error(`cannot decrypt segment ${piece.url}: ${e.message}`); }
+  }
+  return data;
 }

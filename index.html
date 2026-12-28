@@ -60,8 +60,13 @@
       </div>
 
       <div id="quality" class="quality hidden">
-        <label><span>Quality</span><select id="variant"></select></label>
+        <label id="variant-row"><span>Quality</span><select id="variant"></select></label>
         <label id="audio-row"><span>Audio</span><select id="audio"></select></label>
+        <label><span>Output</span><select id="outmode">
+          <option value="mp4">MP4 (video + audio, remuxed in browser)</option>
+          <option value="raw">Original streams (no remux)</option>
+        </select></label>
+        <div id="probe-info" class="probe-info"></div>
       </div>
       <div id="hls-note" class="muted hls-note hidden"></div>
 

@@ -22,7 +22,7 @@ const clamp = (v, lo, hi, d) => { v = parseInt(v, 10); return Number.isFinite(v)
 let req = null, info = null, dl = null, preview = [];
 let view = 'grid';
 let history = [], lastSample = 0, lastConnBytes = [], connSpeed = [], retries = 0;
-let lanes = [], waitingSince = null;
+let lanes = [], waitingSince = null, lastStats = 0;
 
 function log(msg) {
   const el = $('log');
@@ -131,7 +131,9 @@ function run() {
     } else if (dl.status === 'done') {
       $('cancel').classList.add('hidden');
       $('where').textContent = `Saved to ${dl.savedTo}`;
-      notice(`Done. Saved to ${dl.savedTo}`, 'info');
+      const st = dl.stats(dl.tEnd);
+      notice(`Done in ${fmtTime(st.wall / 1000)}. Average ${fmtBytes(st.avg)}/s, top ${fmtBytes(dl.peak)}/s, ` +
+        `${st.speedup.toFixed(1)}× faster than one connection (~${fmtBytes(st.perConn)}/s each). Saved to ${dl.savedTo}`, 'info');
     }
   });
 }
@@ -251,7 +253,16 @@ function frame(t) {
   const t0 = dl?.timeline[0]?.t0;
   setText('s-elapsed', t0 != null ? fmtTime(((dl.status === 'downloading' || dl.status === 'merging' ? performance.now() : dl.tEnd ?? performance.now()) - t0) / 1000) : '–');
   setText('s-retries', dl?.splits ? `${retries} · ${dl.splits} splits` : String(retries));
-  setText('peak', history.length ? `peak ${fmtBytes(Math.max(...history))}/s` : '');
+  if (dl?.status === 'downloading') dl.peak = Math.max(dl.peak ?? 0, speed);
+  setText('peak', dl?.peak ? `top ${fmtBytes(dl.peak)}/s` : '');
+  setText('s-top', dl?.peak ? `${fmtBytes(dl.peak)}/s` : '–');
+  if (dl && t - lastStats > 500) {
+    lastStats = t;
+    const st = dl.stats(dl.status === 'downloading' ? performance.now() : dl.tEnd ?? performance.now());
+    setText('s-avg', st.avg ? `${fmtBytes(st.avg)}/s` : '–');
+    setText('s-speedup', st.recv > 1000 ? `${st.speedup.toFixed(1)}×` : '–');
+    $('speedup-tile').title = st.perConn ? `${dl.connections} connections averaged ${fmtBytes(st.perConn)}/s each. One connection at that speed would take ${fmtTime(st.recv / 1000)}; this took ${fmtTime(st.wall / 1000)}.` : '';
+  } else if (!dl) { setText('s-avg', '–'); setText('s-speedup', '–'); }
 
   if (view === 'grid') drawGrid(viz, pieces, dl ? dl.sorted() : preview, dl ? dl.cellSize : preview[0]?.size, total, t); else drawTimeline(viz, dl, t);
   drawStrip($('strip'), pieces, total, t);

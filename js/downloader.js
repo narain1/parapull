@@ -195,6 +195,24 @@ export class Downloader {
     this.#tick();
   }
 
+  /**
+   * Speedup estimate. wall = time with at least one request open (pauses excluded);
+   * recv = summed per-request time spent receiving data. One connection at the average
+   * per-connection speed would need `recv`, so speedup = recv / wall.
+   */
+  stats(now = performance.now()) {
+    const bytes = this.connBytes.reduce((a, b) => a + b, 0);
+    let recv = 0, wall = 0, curS = -1, curE = -1;
+    for (const e of this.timeline) {
+      const end = e.t1 ?? now;
+      if (e.tData != null) recv += end - e.tData;
+      if (e.t0 > curE) { wall += curE - curS; curS = e.t0; curE = end; } else curE = Math.max(curE, end);
+    }
+    wall += curE - curS;
+    return { bytes, wall, recv, avg: wall > 0 ? (bytes * 1000) / wall : 0,
+      perConn: recv > 0 ? (bytes * 1000) / recv : 0, speedup: wall > 0 ? recv / wall : 0 };
+  }
+
   /** Pieces ordered by byte offset (split pieces are appended to this.pieces). */
   sorted() {
     if (this._sortedLen !== this.pieces.length) {

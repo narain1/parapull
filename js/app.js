@@ -22,7 +22,7 @@ const clamp = (v, lo, hi, d) => { v = parseInt(v, 10); return Number.isFinite(v)
 let req = null, info = null, dl = null, preview = [];
 let view = 'grid';
 let history = [], lastSample = 0, lastConnBytes = [], connSpeed = [], retries = 0;
-let lanes = [];
+let lanes = [], waitingSince = null;
 
 function log(msg) {
   const el = $('log');
@@ -53,21 +53,44 @@ $('analyze').onclick = async () => {
 
 function chip(text, kind = '') { return `<span class="chip ${kind}">${esc(text)}</span>`; }
 
-function rebuildPreview() { preview = planPieces(info.size, info.ranges, Number($('piece').value)); }
-$('piece').onchange = () => { if (info && !dl) rebuildPreview(); };
+// Browsers send at most 6 requests at a time to one HTTP/1.1 host; extra "connections" just wait in the
+// browser's queue holding pieces. HTTP/2 and HTTP/3 multiplex, so more streams are useful there.
+function effectiveConns() {
+  const want = clamp($('conns').value, 1, 32, 8);
+  return /^h[23]/.test(info?.protocol || '') ? want : Math.min(6, want);
+}
+// "Auto": about 6 pieces per connection, 512 KiB to 8 MiB, so the tail of the file stays short.
+function chosenPieceSize() {
+  const v = Number($('piece').value);
+  if (v) return v;
+  if (!info.size) return 4 << 20;
+  const conns = effectiveConns();
+  const q = 256 << 10;
+  return Math.min(8 << 20, Math.max(512 << 10, Math.round(info.size / (conns * 6) / q) * q));
+}
+function rebuildPreview() { preview = planPieces(info.size, info.ranges, chosenPieceSize()); showPieceChip(); }
+function showPieceChip() {
+  const el = $('piece-chip');
+  if (el) el.textContent = `${preview.length} piece${preview.length > 1 ? 's' : ''}${preview.length > 1 ? ' × ' + fmtBytes(preview[0].size) : ''}`;
+}
+$('piece').onchange = $('conns').onchange = () => { if (info && !dl) { rebuildPreview(); $('meta').querySelector('.conn-chip').textContent = `${effectiveConns()} connections`; } };
 
 function showJob() {
   dl = null; history = []; retries = 0; lanes = [];
   rebuildPreview();
   $('log').textContent = '';
   $('lanes').innerHTML = '';
+  const want = clamp($('conns').value, 1, 32, 8), eff = effectiveConns();
+  if (eff < want) log(`Using ${eff} connections: ${info.protocol ? info.protocol + ' host' : 'this host does not reveal HTTP/2 support'}, and browsers send at most 6 requests at a time to an HTTP/1.1 host.`);
   $('job').classList.remove('hidden');
   $('fname').textContent = info.name;
   $('meta').innerHTML = [
     chip(fmtBytes(info.size)), chip(info.type.split(';')[0]),
     info.ranges ? chip(`parallel ranges · size via ${info.sizeSource}`, 'good') : chip('no range support: 1 connection', 'warn'),
-    info.size == null ? chip('size unknown (hidden by CORS)', 'warn') : chip(`${preview.length} piece${preview.length > 1 ? 's' : ''}`),
+    info.size == null ? chip('size unknown (hidden by CORS)', 'warn') : `<span class="chip" id="piece-chip"></span>`, `<span class="chip conn-chip">${effectiveConns()} connections${info.protocol ? ' · ' + info.protocol : ''}</span>`,
   ].join('');
+  showPieceChip();
+  $('hint').classList.add('hidden');
   $('start').classList.remove('hidden');
   $('start').textContent = supportsDisk() ? 'Choose folder & start' : 'Start';
   $('pause').classList.add('hidden'); $('cancel').classList.add('hidden');
@@ -85,8 +108,8 @@ $('start').onclick = async () => {
   $('where').textContent = `Parts folder: ${storage.label}`;
   dl = new Downloader({
     req, info, storage,
-    connections: clamp($('conns').value, 1, 32, 8),
-    pieceSize: Number($('piece').value),
+    connections: effectiveConns(),
+    pieceSize: chosenPieceSize(),
     retries: clamp($('retries').value, 0, 20, 5),
     onLog: log,
   });
@@ -134,18 +157,21 @@ viz.addEventListener('mousemove', (ev) => {
   const r = viz.getBoundingClientRect(), x = ev.clientX - r.left, y = ev.clientY - r.top;
   let html = '';
   if (view === 'grid') {
-    const p = hitGrid(x, y, dl?.pieces ?? preview);
-    if (p) {
-      const st = ['pending', 'downloading', 'done', 'retrying'][p.state];
-      html = `<b>Piece ${p.i + 1}</b> · ${st}${p.state === PIECE.ACTIVE ? ` · conn #${p.conn + 1}` : ''}<br>` +
-        `${fmtBytes(p.start)} – ${p.end != null ? fmtBytes(p.end + 1) : '?'}` +
-        (p.state === PIECE.ACTIVE && p.size ? `<br>${Math.round((p.got / p.size) * 100)}%` : '');
+    const hit = hitGrid(x, y, dl?.pieces ?? preview);
+    if (hit) {
+      const names = ['pending', 'downloading', 'done', 'retrying', 'waiting for server'];
+      html = `<b>${fmtBytes(hit.cs)} – ${hit.ce != null ? fmtBytes(hit.ce) : '?'}</b>` + hit.list.map((p) =>
+        `<br>piece ${p.i + 1}${p.from != null ? ` (split from ${p.from + 1})` : ''} · ${names[p.state]}` +
+        (p.state === PIECE.ACTIVE || p.state === PIECE.CONNECTING ? ` · conn #${p.conn + 1}` : '') +
+        (p.state === PIECE.ACTIVE && p.size ? ` · ${Math.round((p.got / p.size) * 100)}%` : '')).join('');
     }
   } else {
     const e = hitTimeline(x, y);
     if (e) {
       const dur = ((e.t1 ?? performance.now()) - e.t0) / 1000;
-      html = `<b>Piece ${e.i + 1}</b> · conn #${e.conn + 1}<br>${dur.toFixed(2)}s · ${e.t1 == null ? 'in progress' : e.ok ? 'ok' : 'failed'}`;
+      const wait = e.tData != null ? (e.tData - e.t0) / 1000 : null;
+      html = `<b>Piece ${e.i + 1}</b> · conn #${e.conn + 1}<br>${dur.toFixed(2)}s · ${e.t1 == null ? (e.tData == null ? 'waiting for server' : 'in progress') : e.ok ? 'ok' : 'failed'}` +
+        (wait != null ? `<br>first byte after ${wait.toFixed(2)}s` : '');
     }
   }
   tip.classList.toggle('hidden', !html);
@@ -172,14 +198,23 @@ function buildLanes(n) {
 function updateLanes() {
   if (!dl) return;
   const act = new Map();
-  for (const p of dl.pieces) if (p.state === PIECE.ACTIVE) act.set(p.conn, p);
+  let waiting = 0, receiving = 0;
+  for (const p of dl.pieces) if (p.state === PIECE.ACTIVE || p.state === PIECE.CONNECTING) act.set(p.conn, p);
   lanes.forEach((l, c) => {
     const p = act.get(c);
+    const wait = p?.state === PIECE.CONNECTING;
+    if (wait) waiting++; else if (p) receiving++;
     l.el.classList.toggle('idle', !p);
-    l.name.textContent = p ? `#${c + 1} · piece ${p.i + 1}` : `#${c + 1} · idle`;
-    l.spd.textContent = p && connSpeed[c] ? `${fmtBytes(connSpeed[c])}/s` : '–';
+    l.el.classList.toggle('wait', !!wait);
+    l.name.textContent = !p ? `#${c + 1} · idle` : `#${c + 1} · piece ${p.i + 1}${wait ? ' · waiting for server' : ''}`;
+    l.spd.textContent = p && !wait && connSpeed[c] ? `${fmtBytes(connSpeed[c])}/s` : '–';
     l.bar.style.width = p && p.size ? `${(p.got / p.size) * 100}%` : '0%';
   });
+  // Many requests sent but few receiving: browser queueing (HTTP/1.1 allows ~6 per host) or a throttling server.
+  waitingSince = waiting >= 2 && dl.status === 'downloading' ? (waitingSince ?? performance.now()) : null;
+  const show = waitingSince != null && performance.now() - waitingSince > 3000;
+  $('hint').classList.toggle('hidden', !show);
+  if (show) $('hint').textContent = `${receiving} connection${receiving === 1 ? ' is' : 's are'} receiving data and ${waiting} ${waiting === 1 ? 'is' : 'are'} waiting for the server to start sending. This server appears to limit how many connections it serves at once; the waiting ones start as others finish.`;
 }
 
 // ------------------------------------------------------------ render loop
@@ -215,10 +250,10 @@ function frame(t) {
   setText('s-pieces', `${dl ? dl.doneCount : 0} / ${pieces.length}`);
   const t0 = dl?.timeline[0]?.t0;
   setText('s-elapsed', t0 != null ? fmtTime(((dl.status === 'downloading' || dl.status === 'merging' ? performance.now() : dl.tEnd ?? performance.now()) - t0) / 1000) : '–');
-  setText('s-retries', String(retries));
+  setText('s-retries', dl?.splits ? `${retries} · ${dl.splits} splits` : String(retries));
   setText('peak', history.length ? `peak ${fmtBytes(Math.max(...history))}/s` : '');
 
-  if (view === 'grid') drawGrid(viz, pieces, t); else drawTimeline(viz, dl, t);
+  if (view === 'grid') drawGrid(viz, pieces, dl ? dl.sorted() : preview, dl ? dl.cellSize : preview[0]?.size, total, t); else drawTimeline(viz, dl, t);
   drawStrip($('strip'), pieces, total, t);
   drawSpark($('spark'), history, fmtBytes);
 }

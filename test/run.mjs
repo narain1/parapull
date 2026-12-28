@@ -84,5 +84,61 @@ for (const mode of ['hidecr', 'hideall']) {
   console.log(mode, 'via', i2.sizeSource);
 }
 
+// end-game splitting: one range trickles; idle connections must take over its tail
+const slow = http.createServer((q, s) => {
+  s.setHeader('Access-Control-Allow-Origin', '*');
+  const m = /bytes=(\d+)-(\d+)/.exec(q.headers.range || '');
+  if (!m) { s.writeHead(200, { 'Content-Length': data.length }); return s.end(); }
+  const a = +m[1], b = Math.min(+m[2], data.length - 1);
+  if (a >= data.length) { s.writeHead(416); return s.end(); }
+  s.writeHead(206, { 'Content-Range': `bytes ${a}-${b}/${data.length}`, 'Content-Length': b - a + 1 });
+  const body = data.subarray(a, b + 1);
+  if (a !== 0 || b === 0) return s.end(body);
+  let o = 0; // piece 1 at 64 KiB per 50 ms
+  const iv = setInterval(() => { if (o >= body.length || s.destroyed) { clearInterval(iv); return s.end(); } s.write(body.subarray(o, o + 65536)); o += 65536; }, 50);
+  s.on('close', () => clearInterval(iv));
+});
+await new Promise((res) => slow.listen(0, res));
+{
+  const r4 = { url: `http://127.0.0.1:${slow.address().port}/`, headers: {}, warnings: [] };
+  const i4 = await probe(r4);
+  const s4 = new MemStorage();
+  const d4 = new Downloader({ req: r4, info: i4, storage: s4, connections: 4, pieceSize: 4 << 20 });
+  const t0 = Date.now();
+  await d4.start();
+  assert.equal(d4.status, 'done', d4.error);
+  assert.ok(s4.out.equals(data), 'split merge differs');
+  assert.ok(d4.splits > 0, 'no splits happened');
+  console.log(`split test: ${d4.splits} splits, ${d4.pieces.length} pieces, ${Date.now() - t0} ms`);
+}
+slow.close();
+
+// stall watchdog: one response sends half its bytes then hangs; it must be aborted and retried
+let hung = false;
+const hang = http.createServer((q, s) => {
+  s.setHeader('Access-Control-Allow-Origin', '*');
+  const m = /bytes=(\d+)-(\d+)/.exec(q.headers.range || '');
+  if (!m) { s.writeHead(200, { 'Content-Length': data.length }); return s.end(); }
+  const a = +m[1], b = Math.min(+m[2], data.length - 1);
+  if (a >= data.length) { s.writeHead(416); return s.end(); }
+  s.writeHead(206, { 'Content-Range': `bytes ${a}-${b}/${data.length}`, 'Content-Length': b - a + 1 });
+  if (a === 2 << 20 && !hung) { hung = true; s.write(data.subarray(a, a + 300000)); return; }
+  s.end(data.subarray(a, b + 1));
+});
+await new Promise((res) => hang.listen(0, res));
+{
+  const r5 = { url: `http://127.0.0.1:${hang.address().port}/`, headers: {}, warnings: [] };
+  const i5 = await probe(r5);
+  const s5 = new MemStorage();
+  const logs = [];
+  const d5 = new Downloader({ req: r5, info: i5, storage: s5, connections: 2, pieceSize: 1 << 20, stallMs: 1500, onLog: (m) => logs.push(m) });
+  await d5.start();
+  assert.equal(d5.status, 'done', d5.error);
+  assert.ok(s5.out.equals(data), 'stall merge differs');
+  assert.ok(hung && (logs.some((l) => /no data/.test(l)) || d5.splits > 0), 'stall not handled');
+  console.log('stall test:', logs.join('; ') || `${d5.splits} splits`);
+}
+hang.closeAllConnections(); hang.close();
+
 srv.close();
 console.log('all tests passed');

@@ -28,8 +28,9 @@
         <label><span>Connections</span><input id="conns" type="number" min="1" max="32" value="8"></label>
         <label><span>Piece size</span>
           <select id="piece">
+            <option value="0" selected>Auto</option>
             <option value="1048576">1 MiB</option>
-            <option value="4194304" selected>4 MiB</option>
+            <option value="4194304">4 MiB</option>
             <option value="16777216">16 MiB</option>
             <option value="67108864">64 MiB</option>
           </select>
@@ -75,7 +76,7 @@
           <div class="stat"><small>Time left</small><b id="s-eta">–</b></div>
           <div class="stat"><small>Pieces</small><b id="s-pieces">–</b></div>
           <div class="stat"><small>Elapsed</small><b id="s-elapsed">–</b></div>
-          <div class="stat"><small>Retries</small><b id="s-retries">0</b></div>
+          <div class="stat"><small>Retries · splits</small><b id="s-retries">0</b></div>
         </div>
       </div>
 
@@ -97,9 +98,11 @@
         <span><i class="pend"></i>pending</span>
         <span><i class="act"></i>downloading (colour = connection)</span>
         <span><i class="done"></i>done</span>
+        <span><i class="wait"></i>waiting for server</span>
         <span><i class="err"></i>failed, retrying</span>
       </div>
 
+      <div id="hint" class="notice info hidden"></div>
       <div class="panel-head"><h3>Connections</h3></div>
       <div id="lanes" class="lanes"></div>
 

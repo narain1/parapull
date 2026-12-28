@@ -102,6 +102,7 @@ canvas { width: 100%; display: block; border-radius: 12px; background: var(--fie
 .legend .pend { background: var(--pend); border: 1px solid var(--line); }
 .legend .act { background: linear-gradient(90deg, hsl(210 90% 60%), hsl(330 90% 60%)); }
 .legend .done { background: var(--done); }
+.legend .wait { border: 1.5px dashed #8fb0ff; background: transparent; }
 .legend .err { background: var(--err); }
 
 .lanes { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px; }
@@ -113,6 +114,8 @@ canvas { width: 100%; display: block; border-radius: 12px; background: var(--fie
 .lane .track { grid-column: 1 / -1; height: 5px; background: var(--pend); border-radius: 3px; overflow: hidden; }
 .lane .track div { height: 100%; width: 0; border-radius: 3px; transition: width .12s linear; }
 .lane.idle { opacity: .45; }
+.lane.wait .name { color: #8fb0ff; }
+#hint { margin-top: 12px; }
 
 .where { margin-top: 14px; }
 #log { max-height: 120px; overflow: auto; font-size: .74rem; color: var(--muted); margin: 10px 0 0; white-space: pre-wrap; }

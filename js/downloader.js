@@ -1,8 +1,11 @@
 import { partName } from './storage.js';
 import { filenameFromDisposition, filenameFromUrl, sanitizeFilename } from './parse.js';
 
-export const PIECE = { PENDING: 0, ACTIVE: 1, DONE: 2, ERROR: 3 };
+// CONNECTING = request sent, no byte received yet (queued by the browser, or the server is slow to answer).
+export const PIECE = { PENDING: 0, ACTIVE: 1, DONE: 2, ERROR: 3, CONNECTING: 4 };
 const MAX_PIECES = 4096;
+const STALL_MS = 20_000;     // abort and retry a request that stops delivering bytes for this long
+const MIN_SPLIT = 512 << 10; // aria2-style: never split a piece into halves smaller than this
 
 const sleep = (ms, signal) => new Promise((res, rej) => {
   const t = setTimeout(res, ms);
@@ -69,10 +72,19 @@ export async function probe(req, signal) {
   let size = m ? Number(m[1]) : null, source = 'content-range';
   if (size == null) { size = await sizeFromContentLength(req, signal); source = 'content-length'; }
   // Sanity check: last byte readable, byte after it not.
-  if (size != null && !(await rangeStatus(req, size - 1, signal) === 206 && await rangeStatus(req, size, signal) !== 206)) size = null;
+  if (size != null && source === 'content-length' && !(await rangeStatus(req, size - 1, signal) === 206 && await rangeStatus(req, size, signal) !== 206)) size = null;
   if (size == null) { size = await sizeByProbing(req, signal); source = 'probing'; }
   if (size != null) Object.assign(out, { size, ranges: true, sizeSource: source });
+  out.protocol = protocolOf(out.finalUrl);
   return out;
+}
+
+/** 'h2' / 'h3' / 'http/1.1', or '' when the browser hides it (cross-origin without Timing-Allow-Origin). */
+function protocolOf(url) {
+  try {
+    const e = performance.getEntriesByName(url, 'resource');
+    return e.length ? e[e.length - 1].nextHopProtocol || '' : '';
+  } catch { return ''; }
 }
 
 export function planPieces(size, ranges, pieceSize) {
@@ -88,9 +100,11 @@ export function planPieces(size, ranges, pieceSize) {
 }
 
 export class Downloader {
-  constructor({ req, info, storage, connections = 8, pieceSize = 4 << 20, retries = 5, onUpdate, onLog }) {
-    Object.assign(this, { req, info, storage, connections, retries, onUpdate, onLog });
+  constructor({ req, info, storage, connections = 8, stallMs = STALL_MS, pieceSize = 4 << 20, retries = 5, onUpdate, onLog }) {
+    Object.assign(this, { req, info, storage, connections, retries, stallMs, onUpdate, onLog });
     this.pieces = planPieces(info.size, info.ranges, pieceSize);
+    this.cellSize = this.pieces[0]?.size || 1; // byte span of one grid cell; stays fixed when pieces split
+    this.splits = 0;
     this.downloaded = 0;      // bytes in finished pieces + in-flight bytes
     this.samples = [];        // [time, bytes] for speed
     this.status = 'idle';     // idle | downloading | paused | merging | done | error
@@ -139,11 +153,19 @@ export class Downloader {
     this.#tick();
 
     const queue = this.pieces.filter((p) => p.state === PIECE.PENDING);
-    const n = Math.min(this.connections, queue.length);
+    const n = this.info.ranges ? this.connections : 1;
     const failures = [];
     await Promise.all(Array.from({ length: n }, async (_, c) => {
-      while (queue.length && !this.abort.signal.aborted && !failures.length) {
-        const p = queue.shift();
+      while (!this.abort.signal.aborted && !failures.length) {
+        // Queue empty: take the second half of the slowest-to-finish piece instead of idling.
+        let p = queue.shift() ?? this.#steal();
+        if (!p) {
+          // Nothing to steal right now; keep checking while other pieces are still in flight.
+          const busy = this.pieces.some((x) => x.state === PIECE.ACTIVE || x.state === PIECE.CONNECTING || x.state === PIECE.ERROR);
+          if (!busy || !this.info.ranges) break;
+          try { await sleep(400, this.abort.signal); } catch { break; }
+          continue;
+        }
         try { await this.#fetchPiece(p, c); }
         catch (e) {
           if (this.abort.signal.aborted) return;
@@ -160,7 +182,7 @@ export class Downloader {
       this.status = 'merging';
       this.merge = { done: 0, total: this.pieces.length };
       this.#tick();
-      const names = this.pieces.map((p) => partName(p.i));
+      const names = this.sorted().map((p) => partName(p.i));
       const r = await this.storage.finish(this.info.name, names, {
         keepParts: this.keepParts,
         onProgress: (d, t) => { this.merge = { done: d, total: t }; this.#tick(); },
@@ -171,6 +193,33 @@ export class Downloader {
       this.status = 'error'; this.error = `Merge failed: ${e.message}`;
     }
     this.#tick();
+  }
+
+  /** Pieces ordered by byte offset (split pieces are appended to this.pieces). */
+  sorted() {
+    if (this._sortedLen !== this.pieces.length) {
+      this._sorted = [...this.pieces].sort((a, b) => a.start - b.start);
+      this._sortedLen = this.pieces.length;
+    }
+    return this._sorted;
+  }
+
+  #steal() {
+    if (!this.info.ranges) return null;
+    let best = null, bestLeft = 2 * MIN_SPLIT;
+    for (const p of this.pieces) {
+      if (p.state !== PIECE.ACTIVE) continue;
+      const left = p.size - p.got;
+      if (left >= bestLeft) { best = p; bestLeft = left; }
+    }
+    if (!best) return null;
+    const mid = best.start + best.got + Math.floor(bestLeft / 2);
+    const tail = { i: this.pieces.length, start: mid, end: best.end, size: best.end - mid + 1, got: 0,
+      state: PIECE.PENDING, conn: -1, from: best.i };
+    best.end = mid - 1; best.size = mid - best.start; // the running request stops once it reaches the new end
+    this.pieces.push(tail);
+    this.splits++;
+    return tail;
   }
 
   pause() { this.abort?.abort(); }
@@ -184,14 +233,21 @@ export class Downloader {
 
   async #fetchPiece(p, conn) {
     for (let attempt = 0; ; attempt++) {
-      p.state = PIECE.ACTIVE; p.conn = conn;
+      p.state = PIECE.CONNECTING; p.conn = conn;
       this.#tick(-p.got); p.got = 0;
-      const tl = { conn, i: p.i, t0: performance.now(), t1: null, ok: false };
+      const tl = { conn, i: p.i, t0: performance.now(), tData: null, t1: null, ok: false };
       this.timeline.push(tl);
-      let w;
+      let w, stalled = false, lastData = performance.now();
+      const ctl = new AbortController();
+      const onAbort = () => ctl.abort();
+      this.abort.signal.addEventListener('abort', onAbort, { once: true });
+      // Watchdog: only once data has started (waiting for headers is bounded by the browser's own timeout).
+      const dog = setInterval(() => {
+        if (p.state === PIECE.ACTIVE && performance.now() - lastData > this.stallMs) { stalled = true; ctl.abort(); }
+      }, 1000);
       try {
         const range = this.info.ranges ? `bytes=${p.start}-${p.end}` : null;
-        const res = await fetch(this.req.url, buildInit(this.req, { range, signal: this.abort.signal }));
+        const res = await fetch(this.req.url, buildInit(this.req, { range, signal: ctl.signal }));
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         if (range && res.status !== 206) throw new Error('Server ignored the Range request');
         w = await this.storage.writePart(partName(p.i));
@@ -199,10 +255,15 @@ export class Downloader {
         for (;;) {
           const { done, value } = await reader.read();
           if (done) break;
-          await w.write(value);
-          p.got += value.byteLength;
-          this.connBytes[conn] += value.byteLength;
-          this.#tick(value.byteLength);
+          lastData = performance.now();
+          if (p.state === PIECE.CONNECTING) { p.state = PIECE.ACTIVE; tl.tData = lastData; }
+          // p.size can shrink while we read (another connection stole the tail).
+          const chunk = p.size != null && p.got + value.byteLength > p.size ? value.subarray(0, p.size - p.got) : value;
+          if (chunk.byteLength) await w.write(chunk);
+          p.got += chunk.byteLength;
+          this.connBytes[conn] += chunk.byteLength;
+          this.#tick(chunk.byteLength);
+          if (p.size != null && p.got >= p.size) { reader.cancel().catch(() => {}); break; }
         }
         if (p.size != null && p.got !== p.size) throw new Error(`Short read: ${p.got}/${p.size} bytes`);
         await w.close();
@@ -211,6 +272,7 @@ export class Downloader {
         this.#tick();
         return;
       } catch (e) {
+        if (stalled) e = new Error(`no data for ${Math.round(this.stallMs / 1000)}s`);
         tl.t1 = performance.now();
         if (w) await w.abort();
         if (this.abort.signal.aborted) { this.#tick(-p.got); p.got = 0; p.state = PIECE.PENDING; throw e; }
@@ -219,6 +281,9 @@ export class Downloader {
         if (attempt >= this.retries) throw e;
         this.#tick();
         await sleep(Math.min(500 * 2 ** attempt, 8000), this.abort.signal);
+      } finally {
+        clearInterval(dog);
+        this.abort.signal.removeEventListener('abort', onAbort);
       }
     }
   }

@@ -118,14 +118,15 @@ export async function fetchText(url, headers, signal) {
 }
 
 /** Load a URL known (or suspected) to be HLS. Returns { master, media, url }. */
-export async function loadHls(req, signal) {
-  const { text, url } = await fetchText(req.url, req.headers, signal);
+// `fetcher` lets server mode fetch playlists through the Parapull server instead of the browser.
+export async function loadHls(req, signal, fetcher = fetchText) {
+  const { text, url } = await fetcher(req.url, req.headers, signal);
   const pl = parsePlaylist(text, url);
   return pl.type === 'master' ? { master: pl, url } : { media: pl, url };
 }
 
-export async function loadMedia(url, headers, signal) {
-  const r = await fetchText(url, headers, signal);
+export async function loadMedia(url, headers, signal, fetcher = fetchText) {
+  const r = await fetcher(url, headers, signal);
   const pl = parsePlaylist(r.text, r.url);
   if (pl.type !== 'media') throw new Error('Expected a media playlist.');
   if (!pl.endList) pl.live = true;

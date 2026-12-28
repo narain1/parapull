@@ -44,12 +44,23 @@ export function tokenize(input) {
   return out;
 }
 
+// Headers that even a server must not forward: they describe the original connection, and
+// undici rejects some of them. Accept-Encoding is left to the HTTP client (byte ranges need raw bytes).
+const HOP_BY_HOP = new Set(['host', 'connection', 'content-length', 'keep-alive', 'te', 'upgrade',
+  'transfer-encoding', 'expect', 'accept-encoding', 'proxy-connection', 'trailer']);
+
 function addHeader(req, raw) {
   const k = raw.indexOf(':');
   if (k < 1) return;
   const name = raw.slice(0, k).trim();
   const value = raw.slice(k + 1).trim();
   const lower = name.toLowerCase();
+  if (req.server) {
+    if (HOP_BY_HOP.has(lower) || lower.startsWith('proxy-') || lower.startsWith(':')) return;
+    if (lower === 'range') { req.warnings.push('Range header ignored (the downloader sets its own).'); return; }
+    req.headers[name] = value;
+    return;
+  }
   if (FORBIDDEN.has(lower) || lower.startsWith('sec-') || lower.startsWith('proxy-')) {
     req.warnings.push(`Browsers block the "${name}" header; it was dropped.`);
     return;
@@ -74,9 +85,11 @@ function parseCurl(tokens, req) {
         if (val === undefined) val = tokens[++i] ?? '';
         if (flag === '-H' || flag === '--header') addHeader(req, val);
         else if (flag === '-X' || flag === '--request') req.method = val.toUpperCase();
-        else if (flag === '-A' || flag === '--user-agent') req.warnings.push('User-Agent cannot be set from a browser.');
-        else if (flag === '-e' || flag === '--referer') req.warnings.push('Referer cannot be set from a browser.');
-        else if (flag === '-b' || flag === '--cookie') req.warnings.push('Cookie header cannot be set from a browser.');
+        else if (flag === '-A' || flag === '--user-agent') addHeader(req, `User-Agent: ${val}`);
+        else if (flag === '-e' || flag === '--referer') addHeader(req, `Referer: ${val}`);
+        else if (flag === '-b' || flag === '--cookie') {
+          if (val.includes('=')) addHeader(req, `Cookie: ${val}`); else req.warnings.push('Cookie files (-b <file>) are not supported; paste the Cookie header instead.');
+        }
         else if (flag === '-u' || flag === '--user') req.headers['Authorization'] = 'Basic ' + btoa(val);
         else if (flag === '-o' || flag === '--output') req.filename = val;
         else if (flag === '--url') req.url = val;
@@ -97,16 +110,19 @@ function parseWget(tokens, req) {
     let val = eq > 0 ? t.slice(eq + 1) : undefined;
     if (flag === '--header') { addHeader(req, val ?? tokens[++i] ?? ''); }
     else if (flag === '-O' || flag === '--output-document') req.filename = val ?? tokens[++i];
-    else if (flag === '--user-agent' || flag === '-U' || flag === '--referer' || flag === '-P') {
+    else if (flag === '--user-agent' || flag === '-U') addHeader(req, `User-Agent: ${val ?? tokens[++i] ?? ''}`);
+    else if (flag === '--referer') addHeader(req, `Referer: ${val ?? tokens[++i] ?? ''}`);
+    else if (flag === '-P') {
       if (val === undefined) i++;
-      req.warnings.push(`${flag} cannot be applied from a browser.`);
+      req.warnings.push(`${flag} is ignored; use the Save as name instead.`);
     } else if (flag.startsWith('-')) { /* ignore other switches */ }
     else if (!req.url) req.url = t;
   }
 }
 
-export function parseInput(text) {
-  const req = { url: '', method: 'GET', headers: {}, warnings: [] };
+/** server: true keeps headers browsers forbid (User-Agent, Referer, Cookie, Origin, Sec-*), for server-side downloads. */
+export function parseInput(text, { server = false } = {}) {
+  const req = { url: '', method: 'GET', headers: {}, warnings: [], server };
   const trimmed = text.trim();
   if (!trimmed) throw new Error('Paste a URL, curl command or wget command.');
   const tokens = tokenize(trimmed);
@@ -123,6 +139,7 @@ export function parseInput(text) {
     req.warnings.push(`Method ${req.method} is not supported; sending a GET.`);
     req.method = 'GET';
   }
+  delete req.server;
   return req;
 }
 

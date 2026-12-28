@@ -5,6 +5,8 @@ import { drawGrid, drawTimeline, drawStrip, drawSpark, hitGrid, hitTimeline, hue
 import { isM3u8Url, isM3u8Type, loadHls, loadMedia, planHls, containerOf, defaultHlsName, fetchResource, processSegment } from './hls.js';
 import { probeMedia, kinds, describe, isPng } from './probe.js';
 import { muxToMp4, loadFfmpeg, MUX_LIMIT } from './mux.js';
+import { detectServer, api, RemoteJob } from './remote.js';
+import { fetchText } from './hls.js';
 
 const $ = (id) => document.getElementById(id);
 const fmtBytes = (n) => {
@@ -25,6 +27,10 @@ const clamp = (v, lo, hi, d) => { v = parseInt(v, 10); return Number.isFinite(v)
 const EXT = /\.[a-z0-9]{1,5}$/i;
 
 let req = null, info = null, dl = null, preview = [];
+// Server mode: this page is served by the Parapull server (e.g. on a NAS); jobs run there.
+let SERVER = null;
+const viaServer = (url, headers) => api('playlist', { url, headers });
+const playlistFetcher = () => (SERVER ? viaServer : fetchText);
 let hls = null; // { master, url, media, variant, audioMedia, plan, container, audioContainer, estimate }
 let view = 'grid';
 let history = [], lastSample = 0, lastConnBytes = [], connSpeed = [], retries = 0;
@@ -46,7 +52,7 @@ function busy(on) { $('analyze').disabled = on; $('analyze').textContent = on ? 
 $('analyze').onclick = async () => {
   $('warnings').innerHTML = '';
   notice('');
-  try { req = parseInput($('input').value); }
+  try { req = parseInput($('input').value, { server: !!SERVER }); }
   catch (e) { notice(e.message); return; }
   for (const w of req.warnings) $('warnings').insertAdjacentHTML('beforeend', `<li>${esc(w)}</li>`);
   busy(true);
@@ -54,7 +60,7 @@ $('analyze').onclick = async () => {
     hls = null;
     if (isM3u8Url(req.url)) await analyzeHls();
     else {
-      info = await probe(req);
+      info = SERVER ? await api('probe-file', { req }) : await probe(req);
       if (isM3u8Type(info.type)) await analyzeHls(); else showJob();
     }
   } catch (e) {
@@ -63,9 +69,9 @@ $('analyze').onclick = async () => {
 };
 
 async function analyzeHls() {
-  const r = await loadHls(req);
-  hls = { url: r.url, master: r.master ?? null };
-  info = { size: null, ranges: false, type: 'application/vnd.apple.mpegurl', name: defaultHlsName(req), protocol: '' };
+  const r = await loadHls(req, undefined, playlistFetcher());
+  hls = { url: r.url, master: r.master ?? null, videoUri: r.url, audioUri: null };
+  info = { size: null, ranges: false, type: 'application/vnd.apple.mpegurl', name: defaultHlsName(req), protocol: SERVER ? 'server' : '' };
   $('saveas').value = '';
   if (r.media) await setMedia(r.media, null);
   else {
@@ -97,14 +103,16 @@ function fillQualityPicker() {
 
 async function selectVariant(i) {
   const v = hls.master.variants[i];
-  const media = await loadMedia(v.uri, req.headers);
+  const media = await loadMedia(v.uri, req.headers, undefined, playlistFetcher());
+  hls.videoUri = v.uri; hls.audioUri = null;
   let audioMedia = null;
   const ai = Number($('audio').value);
   const a = ai >= 0 ? hls.master.audio[ai] : null;
   if (v.audioGroup && a) {
     // Use the same-named track from this variant's own group (groups often differ per bitrate).
     const t = hls.master.audio.find((x) => x.groupId === v.audioGroup && x.name === a.name && x.uri) ?? a;
-    audioMedia = await loadMedia(t.uri, req.headers);
+    audioMedia = await loadMedia(t.uri, req.headers, undefined, playlistFetcher());
+    hls.audioUri = t.uri;
   }
   await setMedia(media, v, audioMedia);
 }
@@ -127,6 +135,13 @@ async function setMedia(media, variant, audioMedia = null) {
 /** Fetch the init segment (if any) and the first segment, unwrap/decrypt them, and identify the format. */
 async function probeTrack(media) {
   const first = media.segments[0];
+  if (SERVER) {
+    try {
+      const r = await api('probe-track', { first, headers: req.headers });
+      if (r.container === 'unknown') log(`Unrecognised segment format in ${first.uri} (first bytes: ${r.head})`);
+      return r;
+    } catch (e) { log(`Could not probe ${first.uri}: ${e.message}`); return null; }
+  }
   try {
     let init = null;
     if (first.map) {
@@ -205,6 +220,7 @@ function chip(text, kind = '') { return `<span class="chip ${kind}">${esc(text)}
 // browser's queue holding pieces. HTTP/2 and HTTP/3 multiplex, so more streams are useful there.
 function effectiveConns() {
   const want = clamp($('conns').value, 1, 32, 8);
+  if (SERVER) return want; // no browser connection limit on the server
   return /^h[23]/.test(info?.protocol || '') ? want : Math.min(6, want);
 }
 // "Auto": about 6 pieces per connection, 512 KiB to 8 MiB, so the tail of the file stays short.
@@ -260,7 +276,8 @@ function renderMeta() {
   $('hls-note').classList.add('hidden');
 }
 
-function showJob() {
+function showJob({ attached = false } = {}) {
+  dl?.close?.();
   dl = null; history = []; retries = 0; lanes = [];
   $('log').textContent = '';
   $('lanes').innerHTML = '';
@@ -268,17 +285,18 @@ function showJob() {
   $('quality').classList.toggle('hidden', !hls);
   $('variant-row').classList.toggle('hidden', !hls?.master);
   if (!hls?.master) $('audio-row').classList.add('hidden');
-  $('variant').disabled = $('audio').disabled = $('saveas').disabled = $('outmode').disabled = false;
-  rebuildPreview();
+  $('variant').disabled = $('audio').disabled = $('saveas').disabled = $('outmode').disabled = $('subdir').disabled = false;
+  if (attached) { preview = []; renderMeta(); } else rebuildPreview();
   const want = clamp($('conns').value, 1, 32, 8), eff = effectiveConns();
   if (eff < want) log(`Using ${eff} connections: ${info.protocol ? info.protocol + ' host' : 'this host does not reveal HTTP/2 support'}, and browsers send at most 6 requests at a time to an HTTP/1.1 host.`);
   $('job').classList.remove('hidden');
   $('hint').classList.add('hidden');
   $('start').classList.remove('hidden');
-  $('start').textContent = supportsDisk() ? 'Choose folder & start' : 'Start';
-  $('saveas-btn').classList.toggle('hidden', !supportsSaveAs());
+  $('start').textContent = SERVER ? 'Start on server' : supportsDisk() ? 'Choose folder & start' : 'Start';
+  $('saveas-btn').classList.toggle('hidden', !!SERVER || !supportsSaveAs());
+  $('subdir-wrap').classList.toggle('hidden', !SERVER);
   $('pause').classList.add('hidden'); $('cancel').classList.add('hidden');
-  $('where').textContent = supportsDisk() ? '' :
+  $('where').textContent = SERVER ? `Saves to ${SERVER.root} on the server.` : supportsDisk() ? '' :
     'This browser cannot write to a folder you pick. Parts stay in browser storage and the merged file is downloaded at the end.';
   $('job').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
@@ -288,12 +306,13 @@ $('start').onclick = () => begin(false);
 $('saveas-btn').onclick = () => begin(true);
 
 async function begin(saveAs) {
-  if (dl && dl.status === 'paused') { dl.keepParts = $('keep').checked; return run(); }
+  if (dl && (dl.status === 'paused' || dl.status === 'error')) { dl.keepParts = $('keep').checked; return run(); }
   const muxing = hls && $('outmode').value === 'mp4';
   if (muxing && muxProblem()) { notice(muxProblem()); return; }
   if (saveAs && hls?.audioMedia && !muxing) { notice('"Save as…" writes a single file, but this stream has separate audio. Choose MP4 output or use "Choose folder & start".'); return; }
   if (hls) rebuildHlsPlan();
   const name = finalName();
+  if (SERVER) return beginOnServer(name, muxing);
   let storage; // must happen inside this click: the pickers need a user gesture
   try { storage = saveAs ? await SaveAsStorage.create(name) : await createStorage(name); }
   catch (e) { if (e.name !== 'AbortError') log(`Storage error: ${e.message}`); return; }
@@ -323,6 +342,83 @@ async function begin(saveAs) {
   run();
 }
 
+async function beginOnServer(name, muxing) {
+  const connections = effectiveConns();
+  const spec = {
+    req, kind: hls ? 'hls' : 'file', name, subdir: $('subdir').value.trim(), connections,
+    pieceSize: chosenPieceSize(), retries: clamp($('retries').value, 0, 20, 5), keepParts: $('keep').checked,
+    info: hls ? null : info,
+    hls: hls ? { videoUrl: hls.videoUri, audioUrl: hls.audioMedia ? hls.audioUri : null,
+      containers: [hls.container, hls.audioContainer], outmode: muxing ? 'mp4' : 'raw' } : null,
+    display: displayModel(),
+  };
+  let r;
+  try { r = await api('jobs', spec); } catch (e) { notice(`Server refused the job: ${e.message}`); return; }
+  $('saveas').value = r.name;
+  attachRemote(r.id, connections);
+  refreshJobs();
+  run();
+}
+
+/** What the job card needs to redraw an existing server job (stored with the job). */
+function displayModel() {
+  if (!hls) return { info, connections: effectiveConns(), outmode: null };
+  return {
+    info, connections: effectiveConns(), outmode: $('outmode').value,
+    hls: { segs: hls.media.segments.length, audioSegs: hls.audioMedia?.segments.length ?? 0, height: hls.variant?.height ?? 0,
+      duration: hls.media.duration, encrypted: !!hls.media.encrypted, container: hls.container, audioContainer: hls.audioContainer,
+      probe: hls.probe, estimate: hls.estimate, outputs: hls.plan.outputs.map((o) => o.name) },
+  };
+}
+
+function attachRemote(id, connections) {
+  dl = new RemoteJob(id, { connections, onLog: log }).connect();
+  $('variant').disabled = $('audio').disabled = $('saveas').disabled = $('outmode').disabled = $('subdir').disabled = true;
+  buildLanes(connections);
+  history = []; retries = 0; lastConnBytes = new Array(connections).fill(0); connSpeed = new Array(connections).fill(0);
+  $('cancel').classList.remove('hidden');
+}
+
+/** Open an existing server job (from the jobs list) in the job card. */
+async function openServerJob(id) {
+  const j = await api(`jobs/${id}`);
+  const d = j.display;
+  info = d?.info ?? { name: j.name, size: j.total, type: '', ranges: true, protocol: 'server' };
+  req = null;
+  hls = d?.hls ? {
+    master: null, attached: true, media: { segments: { length: d.hls.segs }, duration: d.hls.duration, encrypted: d.hls.encrypted },
+    audioMedia: d.hls.audioSegs ? { segments: { length: d.hls.audioSegs } } : null, variant: { height: d.hls.height },
+    container: d.hls.container, audioContainer: d.hls.audioContainer, probe: d.hls.probe, estimate: d.hls.estimate,
+    plan: { outputs: d.hls.outputs.map((name) => ({ name })) },
+  } : null;
+  if (d?.outmode) $('outmode').value = d.outmode;
+  notice('');
+  showJob({ attached: true });
+  $('saveas').value = j.name; $('subdir').value = j.dir;
+  if (hls) showProbe();
+  attachRemote(id, d?.connections ?? 8);
+  if (['queued', 'building', 'downloading'].includes(j.status)) run();
+  else {
+    $('start').classList.toggle('hidden', !['paused', 'error'].includes(j.status));
+    $('start').textContent = j.status === 'error' ? 'Retry' : 'Resume';
+    $('cancel').classList.toggle('hidden', !['paused', 'error'].includes(j.status));
+    if (j.status === 'done') showServerDone(j);
+    if (j.error) notice(j.error);
+    else if (j.note) notice(j.note, 'info');
+  }
+}
+
+function fileLinks(dir, files) {
+  return files.map((f) => {
+    const relPath = dir ? `${dir}/${f}` : f;
+    return `<a href="files/${relPath.split('/').map(encodeURIComponent).join('/')}">${esc(f)}</a>`;
+  }).join(' · ');
+}
+
+function showServerDone(j) {
+  $('where').innerHTML = `Saved on the server in <code>${esc(SERVER.root)}${j.dir ? '/' + esc(j.dir) : ''}</code>. Download to this computer: ${fileLinks(j.dir, j.files)}`;
+}
+
 function run() {
   $('start').classList.add('hidden'); $('pause').classList.remove('hidden');
   dl.start().then(() => {
@@ -333,7 +429,8 @@ function run() {
       $('start').textContent = dl.error ? 'Retry' : 'Resume';
     } else if (dl.status === 'done') {
       $('cancel').classList.add('hidden');
-      $('where').textContent = `Saved to ${dl.savedTo}`;
+      if (SERVER) { showServerDone({ dir: $('subdir').value.trim(), files: dl.files }); dl.savedTo = dl.files.join(' and '); refreshJobs(); }
+      else $('where').textContent = `Saved to ${dl.savedTo}`;
       const st = dl.stats(dl.tEnd);
       notice(`Done in ${fmtTime(st.wall / 1000)}. Average ${fmtBytes(st.avg)}/s, top ${fmtBytes(dl.peak)}/s, ` +
         `about ${st.speedup.toFixed(1)}× faster than one connection. Saved to ${dl.savedTo}`, 'info');
@@ -346,8 +443,47 @@ $('cancel').onclick = async () => {
   if (!dl || !confirm('Cancel and delete the downloaded parts?')) return;
   await dl.cancel();
   notice('');
+  if (SERVER) { refreshJobs(); if (!req) { dl = null; $('job').classList.add('hidden'); return; } }
   showJob();
 };
+
+// ------------------------------------------------------------ server jobs list
+let jobsTimer = null;
+async function refreshJobs() {
+  if (!SERVER) return;
+  clearTimeout(jobsTimer);
+  try {
+    const list = await api('jobs');
+    $('jobs').classList.toggle('hidden', !list.length);
+    $('jobs-list').innerHTML = list.map((j) => {
+      const pct = j.total ? Math.min(100, (j.downloaded / j.total) * 100) : j.status === 'done' ? 100 : 0;
+      const running = ['queued', 'building', 'downloading'].includes(j.status);
+      return `<div class="job-row ${esc(j.status)}" data-id="${esc(j.id)}">
+        <div class="jr-main"><b>${esc(j.name)}</b><span class="muted">${j.dir ? esc(j.dir) + ' · ' : ''}${new Date(j.createdAt).toLocaleString()}</span></div>
+        <div class="jr-bar"><div style="width:${pct.toFixed(1)}%"></div></div>
+        <span class="jr-status">${esc(j.status)}${running && j.speed ? ' · ' + fmtBytes(j.speed) + '/s' : ''}${j.total ? ' · ' + pct.toFixed(0) + '%' : ''}</span>
+        <span class="jr-actions">${j.status === 'done' ? fileLinks(j.dir, j.files) : ''}
+          <button data-act="open">Open</button>${running ? '' : '<button data-act="remove" title="Remove from the list (files are kept)">✕</button>'}</span>
+      </div>`;
+    }).join('');
+  } catch (e) { log(`Could not list jobs: ${e.message}`); }
+  jobsTimer = setTimeout(refreshJobs, 2000);
+}
+$('jobs-list').onclick = async (ev) => {
+  const b = ev.target.closest('button'); if (!b) return;
+  const id = b.closest('.job-row').dataset.id;
+  if (b.dataset.act === 'open') { await openServerJob(id); $('job').scrollIntoView({ behavior: 'smooth', block: 'start' }); }
+  else if (b.dataset.act === 'remove') { await api(`jobs/${id}`, undefined, 'DELETE').catch((e) => notice(e.message)); refreshJobs(); }
+};
+
+detectServer().then((s) => {
+  SERVER = s;
+  if (!s) return;
+  document.body.classList.add('server-mode');
+  $('mode-note').textContent = `Running on your server (${s.version}). Downloads continue when this page is closed and are saved to ${s.root}.`;
+  $('mode-note').classList.remove('hidden');
+  refreshJobs();
+});
 
 // ------------------------------------------------------------ view tabs + tooltip
 document.querySelectorAll('.tab').forEach((b) => {

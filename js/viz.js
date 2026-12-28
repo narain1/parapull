@@ -90,11 +90,32 @@ export function drawGrid(canvas, pieces, sorted, cellBytes, total, t) {
   }
 }
 
+/** One cell = one piece (HLS segments, or a file of unknown size). */
 function drawWholePiece(ctx, p, x, y, size, rad, t) {
   if (!p || p.state === PIECE.PENDING) return;
+  if (p.state === PIECE.CONNECTING) {
+    ctx.save(); ctx.setLineDash([3, 3]); ctx.lineWidth = 1.5;
+    ctx.strokeStyle = `hsla(${hue(p.conn)} 90% 65% / ${.45 + .4 * Math.sin(t / 250)})`;
+    rr(ctx, x + .75, y + .75, size - 1.5, size - 1.5, rad); ctx.stroke(); ctx.restore();
+    return;
+  }
   ctx.save(); rr(ctx, x, y, size, size, rad); ctx.clip();
-  ctx.fillStyle = p.state === PIECE.DONE ? doneGradient(ctx, x, y, size, size) : activeColor(Math.max(0, p.conn), t);
-  ctx.fillRect(x, y, size, size); ctx.restore();
+  if (p.state === PIECE.DONE) {
+    ctx.fillStyle = doneGradient(ctx, x, y, size, size); ctx.fillRect(x, y, size, size);
+    const f = 1 - (t - (p.doneAt ?? -1e9)) / 900;
+    if (f > 0) { ctx.fillStyle = `rgba(255,255,255,${.75 * f})`; ctx.fillRect(x, y, size, size); }
+  } else if (p.state === PIECE.ERROR) {
+    ctx.fillStyle = C.err; ctx.globalAlpha = .55 + .45 * Math.sin(t / 120); ctx.fillRect(x, y, size, size);
+  } else {
+    const sz = p.size ?? p.expect;
+    const frac = sz ? Math.min(1, p.got / sz) : .5;
+    ctx.fillStyle = activeColor(Math.max(0, p.conn), t); ctx.fillRect(x, y, size * frac, size);
+  }
+  ctx.restore();
+  if (p.state === PIECE.ACTIVE) {
+    ctx.strokeStyle = `hsla(${hue(p.conn)} 95% 70% / .85)`; ctx.lineWidth = 1;
+    rr(ctx, x + .75, y + .75, size - 1.5, size - 1.5, rad); ctx.stroke();
+  }
 }
 
 // ---------------------------------------------------------------- timeline (gantt)
@@ -174,7 +195,21 @@ export function drawStrip(canvas, pieces, total, t) {
   const { ctx, w, h } = setup(canvas, 34);
   const pad = 6, bw = w - pad * 2, by = 6, bh = h - 12;
   rr(ctx, pad, by, bw, bh, 6); ctx.fillStyle = C.pend; ctx.fill();
-  if (!total) return;
+  if (!total) { // no byte offsets (HLS): equal-width slot per piece, in playlist order
+    const n = pieces.length;
+    if (n < 2) return;
+    ctx.save(); rr(ctx, pad, by, bw, bh, 6); ctx.clip();
+    for (const p of pieces) {
+      if (p.state === PIECE.PENDING || p.state === PIECE.CONNECTING) continue;
+      const x = pad + (p.i / n) * bw, fw = bw / n;
+      const sz = p.size ?? p.expect;
+      const frac = p.state === PIECE.ACTIVE ? (sz ? Math.min(1, p.got / sz) : .5) : 1;
+      ctx.fillStyle = p.state === PIECE.DONE ? doneGradient(ctx, 0, by, 0, bh) : p.state === PIECE.ERROR ? C.err : activeColor(p.conn, t);
+      ctx.fillRect(x, by, Math.max(1, fw * frac) + .5, bh);
+    }
+    ctx.restore();
+    return;
+  }
   ctx.save(); rr(ctx, pad, by, bw, bh, 6); ctx.clip();
   for (const p of pieces) {
     if (p.state === PIECE.PENDING || p.state === PIECE.CONNECTING) continue;

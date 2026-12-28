@@ -1,4 +1,5 @@
 import { partName } from './storage.js';
+import { decrypt } from './hls.js';
 import { filenameFromDisposition, filenameFromUrl, sanitizeFilename } from './parse.js';
 
 // CONNECTING = request sent, no byte received yet (queued by the browser, or the server is slow to answer).
@@ -100,10 +101,13 @@ export function planPieces(size, ranges, pieceSize) {
 }
 
 export class Downloader {
-  constructor({ req, info, storage, connections = 8, stallMs = STALL_MS, pieceSize = 4 << 20, retries = 5, onUpdate, onLog }) {
+  // plan (HLS): { pieces, outputs: [{ name, pieces: [i...] }] }. Each piece has its own url / byte range / key.
+  constructor({ req, info, storage, plan = null, connections = 8, stallMs = STALL_MS, pieceSize = 4 << 20, retries = 5, onUpdate, onLog }) {
     Object.assign(this, { req, info, storage, connections, retries, stallMs, onUpdate, onLog });
-    this.pieces = planPieces(info.size, info.ranges, pieceSize);
-    this.cellSize = this.pieces[0]?.size || 1; // byte span of one grid cell; stays fixed when pieces split
+    this.hls = !!plan;
+    this.pieces = plan ? plan.pieces : planPieces(info.size, info.ranges, pieceSize);
+    this.outputs = plan ? plan.outputs : null;
+    this.cellSize = plan ? null : this.pieces[0]?.size || 1; // byte span of one grid cell; stays fixed when pieces split
     this.splits = 0;
     this.downloaded = 0;      // bytes in finished pieces + in-flight bytes
     this.samples = [];        // [time, bytes] for speed
@@ -145,15 +149,14 @@ export class Downloader {
     for (const p of this.pieces) {
       if (p.state === PIECE.DONE) continue;
       p.got = 0; p.state = PIECE.PENDING;
-      if (!single && await this.storage.hasPart(partName(p.i), p.size) !== null) {
-        p.state = PIECE.DONE; p.got = p.size;
-      }
+      const have = single ? null : await this.storage.hasPart(partName(p.i), p.size);
+      if (have !== null) { p.state = PIECE.DONE; p.size = p.got = have; }
     }
     this.downloaded = this.pieces.reduce((n, p) => n + (p.state === PIECE.DONE ? p.size : 0), 0);
     this.#tick();
 
     const queue = this.pieces.filter((p) => p.state === PIECE.PENDING);
-    const n = this.info.ranges ? this.connections : 1;
+    const n = this.info.ranges || this.hls ? this.connections : 1;
     const failures = [];
     await Promise.all(Array.from({ length: n }, async (_, c) => {
       while (!this.abort.signal.aborted && !failures.length) {
@@ -182,12 +185,18 @@ export class Downloader {
       this.status = 'merging';
       this.merge = { done: 0, total: this.pieces.length };
       this.#tick();
-      const names = this.sorted().map((p) => partName(p.i));
-      const r = await this.storage.finish(this.info.name, names, {
-        keepParts: this.keepParts,
-        onProgress: (d, t) => { this.merge = { done: d, total: t }; this.#tick(); },
-      });
-      this.savedTo = r.where;
+      const outs = this.outputs ?? [{ name: this.info.name, pieces: this.sorted().map((p) => p.i) }];
+      const where = [];
+      let base = 0;
+      for (const [k, o] of outs.entries()) {
+        const r = await this.storage.finish(o.name, o.pieces.map(partName), {
+          keepParts: this.keepParts, cleanup: k === outs.length - 1,
+          onProgress: (d) => { this.merge = { done: base + d, total: this.pieces.length }; this.#tick(); },
+        });
+        base += o.pieces.length;
+        where.push(r.where);
+      }
+      this.savedTo = where.join(' and ');
       this.status = 'done';
     } catch (e) {
       this.status = 'error'; this.error = `Merge failed: ${e.message}`;
@@ -196,21 +205,27 @@ export class Downloader {
   }
 
   /**
-   * Speedup estimate. wall = time with at least one request open (pauses excluded);
-   * recv = summed per-request time spent receiving data. One connection at the average
-   * per-connection speed would need `recv`, so speedup = recv / wall.
+   * Speedup estimate. wall = time with at least one request open (pauses excluded).
+   * One connection would make the same requests back to back, paying each transfer plus a
+   * first-byte delay. The median delay is used, because waits caused by our own parallel
+   * requests queueing at the server would not happen on a single connection.
    */
   stats(now = performance.now()) {
     const bytes = this.connBytes.reduce((a, b) => a + b, 0);
     let recv = 0, wall = 0, curS = -1, curE = -1;
+    const waits = [];
     for (const e of this.timeline) {
       const end = e.t1 ?? now;
-      if (e.tData != null) recv += end - e.tData;
+      if (e.tData != null) { recv += end - e.tData; waits.push(e.tData - e.t0); }
       if (e.t0 > curE) { wall += curE - curS; curS = e.t0; curE = end; } else curE = Math.max(curE, end);
     }
     wall += curE - curS;
-    return { bytes, wall, recv, avg: wall > 0 ? (bytes * 1000) / wall : 0,
-      perConn: recv > 0 ? (bytes * 1000) / recv : 0, speedup: wall > 0 ? recv / wall : 0 };
+    waits.sort((x, y) => x - y);
+    const latency = waits.length ? waits[waits.length >> 1] : 0;
+    const single = recv + latency * waits.length;
+    return { bytes, wall, recv, latency, requests: waits.length, single,
+      avg: wall > 0 ? (bytes * 1000) / wall : 0,
+      perConn: single > 0 ? (bytes * 1000) / single : 0, speedup: wall > 0 ? single / wall : 0 };
   }
 
   /** Pieces ordered by byte offset (split pieces are appended to this.pieces). */
@@ -264,11 +279,13 @@ export class Downloader {
         if (p.state === PIECE.ACTIVE && performance.now() - lastData > this.stallMs) { stalled = true; ctl.abort(); }
       }, 1000);
       try {
-        const range = this.info.ranges ? `bytes=${p.start}-${p.end}` : null;
-        const res = await fetch(this.req.url, buildInit(this.req, { range, signal: ctl.signal }));
+        const range = p.range ? `bytes=${p.range.start}-${p.range.end}` : !this.hls && this.info.ranges ? `bytes=${p.start}-${p.end}` : null;
+        const res = await fetch(p.url ?? this.req.url, buildInit(this.req, { range, signal: ctl.signal }));
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         if (range && res.status !== 206) throw new Error('Server ignored the Range request');
+        if (p.size == null) p.expect = Number(res.headers.get('content-length')) || null;
         w = await this.storage.writePart(partName(p.i));
+        const enc = p.key ? [] : null; // AES-128 segments are decrypted whole, after download
         const reader = res.body.getReader();
         for (;;) {
           const { done, value } = await reader.read();
@@ -277,13 +294,14 @@ export class Downloader {
           if (p.state === PIECE.CONNECTING) { p.state = PIECE.ACTIVE; tl.tData = lastData; }
           // p.size can shrink while we read (another connection stole the tail).
           const chunk = p.size != null && p.got + value.byteLength > p.size ? value.subarray(0, p.size - p.got) : value;
-          if (chunk.byteLength) await w.write(chunk);
+          if (chunk.byteLength) { if (enc) enc.push(chunk); else await w.write(chunk); }
           p.got += chunk.byteLength;
           this.connBytes[conn] += chunk.byteLength;
           this.#tick(chunk.byteLength);
           if (p.size != null && p.got >= p.size) { reader.cancel().catch(() => {}); break; }
         }
         if (p.size != null && p.got !== p.size) throw new Error(`Short read: ${p.got}/${p.size} bytes`);
+        if (enc) await w.write(await decrypt(await new Blob(enc).arrayBuffer(), p.key, p.seq, this.req.headers, ctl.signal));
         await w.close();
         p.state = PIECE.DONE; p.size ??= p.got;
         tl.t1 = p.doneAt = performance.now(); tl.ok = true;

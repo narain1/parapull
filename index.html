@@ -21,7 +21,7 @@
     </header>
 
     <section class="card" id="input-card">
-      <label class="field-label" for="input">URL, <code>curl</code> or <code>wget</code> command</label>
+      <label class="field-label" for="input">URL, <code>curl</code> or <code>wget</code> command. Files and HLS streams (<code>.m3u8</code>) work.</label>
       <textarea id="input" rows="3" spellcheck="false"
         placeholder="https://example.com/big.iso&#10;curl -L -H 'Authorization: Bearer …' https://example.com/file.zip"></textarea>
       <div class="opts">
@@ -47,15 +47,23 @@
       <div class="job-head">
         <div class="file-icon" aria-hidden="true"></div>
         <div class="file-info">
-          <h2 id="fname">file</h2>
+          <label class="saveas-label" for="saveas">Save as</label>
+          <input id="saveas" class="saveas" spellcheck="false" autocomplete="off">
           <div id="meta" class="chips"></div>
         </div>
         <div class="btns">
           <button id="start" class="primary">Choose folder &amp; start</button>
+          <button id="saveas-btn" class="hidden" title="Pick the file name and location in your system's save dialog">Save as…</button>
           <button id="pause" class="hidden">Pause</button>
           <button id="cancel" class="hidden danger">Cancel</button>
         </div>
       </div>
+
+      <div id="quality" class="quality hidden">
+        <label><span>Quality</span><select id="variant"></select></label>
+        <label id="audio-row"><span>Audio</span><select id="audio"></select></label>
+      </div>
+      <div id="hls-note" class="muted hls-note hidden"></div>
 
       <div class="hero">
         <div class="ring-wrap">
@@ -79,19 +87,19 @@
           <div class="stat"><small>Average</small><b id="s-avg">–</b></div>
           <div class="stat"><small>Time left</small><b id="s-eta">–</b></div>
           <div class="stat"><small>Elapsed</small><b id="s-elapsed">–</b></div>
-          <div class="stat"><small>Pieces</small><b id="s-pieces">–</b></div>
+          <div class="stat"><small id="pieces-label">Pieces</small><b id="s-pieces">–</b></div>
           <div class="stat"><small>Retries · splits</small><b id="s-retries">0</b></div>
         </div>
       </div>
 
       <div class="panel-head">
         <h3>File map</h3>
-        <span class="muted">left = first byte, right = last byte</span>
+        <span class="muted" id="map-note">left = first byte, right = last byte</span>
       </div>
       <canvas id="strip"></canvas>
 
       <div class="panel-head">
-        <h3>Pieces</h3>
+        <h3 id="pieces-head">Pieces</h3>
         <div class="tabs" role="tablist">
           <button class="tab active" data-view="grid" role="tab">Blocks</button>
           <button class="tab" data-view="timeline" role="tab">Timeline</button>

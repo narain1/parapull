@@ -18,7 +18,8 @@ class Base {
     try {
       const fh = await this.parts.getFileHandle(name);
       const f = await fh.getFile();
-      return f.size === expected ? f.size : null;
+      // Writes only commit on close(), so any existing part is complete; HLS parts have no known size.
+      return expected == null ? (f.size > 0 ? f.size : null) : f.size === expected ? f.size : null;
     } catch { return null; }
   }
   async writePart(name) {
@@ -43,7 +44,7 @@ export class DiskStorage extends Base {
     return s;
   }
 
-  async finish(finalName, names, { keepParts, onProgress }) {
+  async finish(finalName, names, { keepParts, cleanup = true, onProgress }) {
     const fh = await this.root.getFileHandle(finalName, { create: true });
     const out = await fh.createWritable({ keepExistingData: false });
     try {
@@ -55,7 +56,7 @@ export class DiskStorage extends Base {
       }
       await out.close();
     } catch (e) { await out.abort().catch(() => {}); throw e; }
-    if (!keepParts) await this.cleanup();
+    if (!keepParts && cleanup) await this.cleanup();
     return { where: `${this.root.name}/${finalName}` };
   }
 
@@ -75,7 +76,7 @@ export class OpfsStorage extends Base {
     return s;
   }
 
-  async finish(finalName, names, { onProgress }) {
+  async finish(finalName, names, { cleanup = true, onProgress }) {
     const files = [];
     for (const n of names) {
       files.push(await (await this.parts.getFileHandle(n)).getFile());
@@ -84,8 +85,48 @@ export class OpfsStorage extends Base {
     const url = URL.createObjectURL(new Blob(files)); // OPFS files are disk-backed, not copied into RAM
     const a = Object.assign(document.createElement('a'), { href: url, download: finalName });
     document.body.append(a); a.click(); a.remove();
-    setTimeout(async () => { URL.revokeObjectURL(url); await this.cleanup(); }, 5 * 60_000);
+    setTimeout(async () => { URL.revokeObjectURL(url); if (cleanup) await this.cleanup(); }, 5 * 60_000);
     return { where: 'your browser downloads' };
+  }
+
+  async cleanup() {
+    await this.root.removeEntry(this.partsDirName, { recursive: true }).catch(() => {});
+  }
+}
+
+export const supportsSaveAs = () => typeof window.showSaveFilePicker === 'function';
+
+// "Save as…": the OS save dialog picks the final file; parts live in browser storage meanwhile.
+export class SaveAsStorage extends Base {
+  static async create(fileName) {
+    const ext = (fileName.match(/\.([a-z0-9]{1,5})$/i) || [])[1];
+    const handle = await window.showSaveFilePicker({
+      id: 'parapull-save', startIn: 'downloads', suggestedName: fileName,
+      ...(ext ? { types: [{ description: ext.toUpperCase() + ' file', accept: { 'application/octet-stream': ['.' + ext] } }] } : {}),
+    });
+    const s = new SaveAsStorage();
+    s.handle = handle;
+    s.root = await navigator.storage.getDirectory();
+    s.partsDirName = `${handle.name}.parts`;
+    s.parts = await s.root.getDirectoryHandle(s.partsDirName, { create: true });
+    s.label = `browser storage/${s.partsDirName} → ${handle.name}`;
+    s.finalName = handle.name;
+    return s;
+  }
+
+  async finish(_name, names, { keepParts, cleanup = true, onProgress }) {
+    const out = await this.handle.createWritable({ keepExistingData: false });
+    try {
+      let done = 0;
+      for (const n of names) {
+        const f = await (await this.parts.getFileHandle(n)).getFile();
+        await f.stream().pipeTo(new WritableStream({ write: (c) => out.write(c) }), { preventClose: true });
+        onProgress?.(++done, names.length);
+      }
+      await out.close();
+    } catch (e) { await out.abort().catch(() => {}); throw e; }
+    if (!keepParts && cleanup) await this.cleanup();
+    return { where: this.handle.name };
   }
 
   async cleanup() {

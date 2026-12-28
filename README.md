@@ -6,7 +6,7 @@ An aria2-style segmented, parallel downloader that runs entirely in your browser
 
 ## How it works
 
-1. Paste a URL, a `curl ...` command (headers, `-u`, `-o`, `-L` are understood) or a `wget ...` command.
+1. Paste a URL, a `curl ...` command (headers, `-u`, `-o`, `-L` are understood) or a `wget ...` command. HLS playlists (`.m3u8`) are supported too (see below).
 2. **Analyze** sends a 1-byte ranged GET to learn the size, range support and filename.
 3. **Choose folder & start** opens a folder picker (starting in Downloads). Parapull creates `<file>.parts/` there.
 4. N connections (default 8) pull fixed-size pieces (default 4 MiB) with `Range` requests. Each piece is written to its own `part-NNNNNN` file. Failed pieces retry with backoff.
@@ -15,6 +15,17 @@ An aria2-style segmented, parallel downloader that runs entirely in your browser
 Pause/resume works: complete part files already on disk are skipped.
 
 The visualizer shows one cell per piece (fills as bytes arrive, colored per connection), a linear map of the file, and a speed graph.
+
+## HLS (`.m3u8`) streams
+
+- Master playlists show a **quality** picker (resolution, bitrate, frame rate, codecs) and an **audio** picker when audio is a separate track.
+- Segments download in parallel over the same connection pool. AES-128 encrypted streams are decrypted locally with WebCrypto. Byte-range segments and fMP4 (`EXT-X-MAP`) are supported.
+- Output: MPEG-TS streams become one `.ts` file; fMP4 streams become `.mp4`. Separate audio is saved as a second file (`name.audio.m4a`); the app shows the `ffmpeg -c copy` command to join them.
+- Not supported: live streams (no `#EXT-X-ENDLIST`), DRM (SAMPLE-AES / FairPlay / Widevine), subtitles.
+
+## Save as
+
+The name field at the top of a job is editable. **Choose folder & start** writes parts and the final file into a folder you pick. **Save as…** (Chromium) opens the system save dialog for the final file and keeps parts in browser storage until the merge.
 
 ## Browser support
 

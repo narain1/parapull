@@ -16,7 +16,7 @@
       <div class="logo" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
       <div>
         <h1>Para<span>pull</span></h1>
-        <p>Parallel, segmented downloads that run entirely in your browser.</p>
+        <p id="tagline">Parallel, segmented downloads that run entirely in your browser.</p>
       </div>
     </header>
     <div id="mode-note" class="notice info hidden"></div>
@@ -66,7 +66,7 @@
         <label id="variant-row"><span>Quality</span><select id="variant"></select></label>
         <label id="audio-row"><span>Audio</span><select id="audio"></select></label>
         <label><span>Output</span><select id="outmode">
-          <option value="mp4">MP4 (video + audio, remuxed in browser)</option>
+          <option value="mp4">MP4 (video + audio, remuxed)</option>
           <option value="raw">Original streams (no remux)</option>
         </select></label>
         <div id="probe-info" class="probe-info"></div>
@@ -139,7 +139,7 @@
     </section>
 
     <footer class="muted">
-      Everything runs locally. The file's server must allow cross-origin requests (CORS) and byte ranges.
+      <span id="footer-note">Everything runs locally. The file's server must allow cross-origin requests (CORS) and byte ranges.</span>
       <a href="https://github.com/narain1/parapull">Source</a>
     </footer>
   </main>

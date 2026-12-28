@@ -258,8 +258,8 @@ function renderMeta() {
     ].join('');
     const muxing = $('outmode').value === 'mp4';
     $('hls-note').textContent = muxing
-      ? `After downloading, the ${hls.audioMedia ? 'video and audio tracks are' : 'stream is'} remuxed into one MP4 in your browser with ffmpeg.wasm (stream copy, no re-encoding).` +
-        (hls.estimate > MUX_LIMIT ? ' This stream is large; if the remux runs out of memory, choose "Original streams".' : '')
+      ? `After downloading, the ${hls.audioMedia ? 'video and audio tracks are' : 'stream is'} remuxed into one MP4 ${SERVER ? 'on the server with ffmpeg' : 'in your browser with ffmpeg.wasm'} (stream copy, no re-encoding).` +
+        (!SERVER && hls.estimate > MUX_LIMIT ? ' This stream is large; if the remux runs out of memory, choose "Original streams".' : '')
       : hls.audioMedia
       ? `Audio is a separate track in this stream, so you get two files. Combine them with: ffmpeg -i "${hls.plan.outputs[0].name}" -i "${hls.plan.outputs[1].name}" -c copy "${hls.plan.outputs[0].name.replace(EXT, '')}.joined.mp4"`
       : hls.container === 'ts' ? 'Segments are MPEG-TS and are joined into one .ts file. VLC, mpv and most TVs play it directly.' : '';
@@ -480,6 +480,8 @@ detectServer().then((s) => {
   SERVER = s;
   if (!s) return;
   document.body.classList.add('server-mode');
+  $('tagline').textContent = 'Parallel, segmented downloads running on your server.';
+  $('footer-note').textContent = 'Downloads run on the server, so cross-origin (CORS) limits and blocked headers do not apply.';
   $('mode-note').textContent = `Running on your server (${s.version}). Downloads continue when this page is closed and are saved to ${s.root}.`;
   $('mode-note').classList.remove('hidden');
   refreshJobs();

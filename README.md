@@ -45,6 +45,20 @@ The name field at the top of a job is editable. **Choose folder & start** writes
 - Only GET requests. If the server ignores ranges, a single connection is used.
 - No cookies are sent (`credentials: 'omit'`); use an `Authorization` header instead.
 
+## Server mode (self-hosted, e.g. TrueNAS)
+
+The same UI can be served by a small Node server (`server/`) that runs the downloads itself. A server has no CORS limits and can send every header from a pasted curl (`User-Agent`, `Referer`, `Cookie`, `Origin`, `Sec-*`), so links that fail in the browser work. Muxing uses native ffmpeg, so file size isn't limited by browser memory.
+
+- Jobs keep running when the page is closed. The page lists them ("Server downloads"), shows the same live grid, timeline and stats over server-sent events, and links finished files for download.
+- Jobs survive restarts: state is kept in `<downloads>/.parapull/jobs.json` (mode 600, because it holds request headers), and Resume continues from the saved parts.
+- Environment: `DOWNLOAD_DIR` (default `/downloads`), `PORT` (8790), `LISTEN_HOST`, `DISPLAY_ROOT` (path shown in the UI), `PARAPULL_PASSWORD` (optional HTTP basic auth).
+- The server fetches whatever URL it is given, including addresses on your LAN, so only expose it on a trusted network or set `PARAPULL_PASSWORD`.
+
+```sh
+docker build -t 192.168.0.11:5000/parapull:TAG . && docker push 192.168.0.11:5000/parapull:TAG
+docker run -p 8790:8790 -v /path/to/downloads:/downloads --user 568:568 192.168.0.11:5000/parapull:TAG
+```
+
 ## Develop
 
 No build step. `python3 -m http.server` and open the page. Tests: `node test/run.mjs` (parser, ranged download with a failing piece, merge, resume).
